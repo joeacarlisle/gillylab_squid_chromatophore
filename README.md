@@ -257,6 +257,7 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 |   chromas_export.py                   reads CHROMAS Zarr output (runs in the CHROMAS environment)
 |   import_view.py                      the Datasets tab (run CHROMAS, import its results)
 |   training_view.py                    the Training tab (random forest and neural network, step by step)
+|   share_datasets.py                   Share datasets (CSV) button: zips of a dataset's CSV files with a README for students
 |   rf_training_view.py                 helpers of the Training tab (training sets, videos, lookup tables, models)
 |   video_view.py, video_prep.py        the Video tab and the ffmpeg / ffprobe steps behind it
 |   chromas_view.py                     the Chromatophores tab and the Run CHROMAS form

@@ -13,6 +13,7 @@ A dataset imported before positions were exported (no centroids.csv) cannot be a
 importing it again from its .zarr adds them.  Runs in a background thread, one job at a time.
 """
 import json
+import os
 import re
 import threading
 import time
@@ -25,6 +26,7 @@ import panel as pn
 import chromas_activation as ca
 import chromas_bridge as cb
 import dataset_state
+import share_datasets as sd
 from chromas_view import run_form
 
 pn.extension('tabulator')
@@ -215,6 +217,10 @@ def datasets_panel(dataset_sel=None):
     import_btn = pn.widgets.Button(name='Import from CHROMAS (.zarr)', button_type='primary',
                                    disabled=bool(problems))
     load_btn = pn.widgets.Button(name='Load exported results')
+    share_mode = pn.widgets.RadioButtonGroup(name='Share as', options=['One zip per dataset', 'One zip for all ticked'],
+                                             value='One zip per dataset', button_type='primary', button_style='outline',
+                                             width=330)
+    share_btn = pn.widgets.Button(name='Share datasets (CSV)', button_type='primary', width=190)
     remove_btn = pn.widgets.Button(name='Remove from dashboard', button_type='warning')
     zarr_btn = pn.widgets.Button(name='Delete CHROMAS result (.zarr)', button_type='danger')
     confirm_text = pn.pane.Markdown('', sizing_mode='stretch_width')
@@ -371,6 +377,25 @@ def datasets_panel(dataset_sel=None):
             return f'loaded {", ".join(done)}.'
         poller()
         _start(run, f'Loading {", ".join(todo)}')
+
+    def _share(_):
+        names = _selected()
+        todo = [n for n in names if n in state['exported']]
+        if not todo:
+            _say('Failed: tick one or more exported datasets in the table (the "exported" column); the tick box in the '
+                 'header ticks them all.')
+            return
+        combined = share_mode.value == 'One zip for all ticked'
+
+        def run():
+            paths = sd.share(todo, combined=combined, log=_log)
+            if os.name == 'nt':
+                os.startfile(str(paths[0].parent))                 # the dashboard runs on this computer
+            skipped = [n for n in names if n not in todo]
+            extra = f' Skipped (not exported): {", ".join(skipped)}.' if skipped else ''
+            return (f'shared {len(todo)} dataset(s) as {len(paths)} zip file(s) in {paths[0].parent}.{extra}')
+        poller()
+        _start(run, f'Packing {", ".join(todo)} as CSV')
 
     def _close_confirm(*_):
         pend.update(kind=None, names=[])
@@ -540,6 +565,7 @@ def datasets_panel(dataset_sel=None):
     stop_btn.on_click(_stop)
     load_btn.on_click(_load)
     remove_btn.on_click(_ask_remove)
+    share_btn.on_click(_share)
     zarr_btn.on_click(_ask_zarr)
     confirm_btn.on_click(_confirm)
     cancel_btn.on_click(_close_confirm)
@@ -587,6 +613,15 @@ def datasets_panel(dataset_sel=None):
                          'The best way to see pigment it missed, or debris it took for pigment.',
                          sizing_mode='stretch_width'),
         pn.Row(video_kind, video_chunk, video_secs, pn.Column(pn.Spacer(height=22), video_btn)),
+        pn.pane.Markdown('**Share datasets** as CSV for a student or collaborator: tick one, several or all (the tick '
+                         'box in the table header), then **Share datasets (CSV)**. Each zip holds the dataset\'s CSV '
+                         'files (areas, positions, focus, quality checks and, if analysed, the activation results), '
+                         'the outline pictures, `dataset_info.csv` (how it was made) and a README explaining every file '
+                         'and column. They open in Excel, R, Python or MATLAB with no CHROMAS or dashboard. **One zip '
+                         'for all ticked** puts them in one file, a folder each, with `datasets.csv` listing them. The '
+                         'zips go to `processed\\shared`, which opens when they are ready.',
+                         sizing_mode='stretch_width'),
+        pn.Row(share_btn, share_mode),
         pn.pane.Markdown('**Remove datasets** (tick them in the table first). **Remove from dashboard** deletes the '
                          'dataset\'s database rows, exported files and Activation results; its CHROMAS result (.zarr) is '
                          'kept, so it can be imported again. **Delete CHROMAS result (.zarr)** moves one result folder '
