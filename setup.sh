@@ -16,7 +16,7 @@ cd "$(dirname "$0")"
 if ! command -v python3.13 >/dev/null 2>&1; then
   echo "Python 3.13 not found."
   echo "  macOS (Homebrew):   brew install python@3.13"
-  echo "  Ubuntu / Debian:    see the README (apt or pyenv)"
+  echo "  Ubuntu / Debian:    see the README (apt or pyenv); with pyenv, run  pyenv local 3.13  here first"
   exit 1
 fi
 

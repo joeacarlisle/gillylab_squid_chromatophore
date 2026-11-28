@@ -47,20 +47,37 @@ Install Python 3.13 from python.org (not from the Microsoft Store, which puts it
 
     brew install python@3.13
 
-#### Linux (Ubuntu / Debian) using apt install
+#### Linux (Ubuntu / Debian)
 
-    sudo add-apt-repository ppa:deadsnakes/ppa
+Use Python from your distribution's own repositories if it offers 3.13. Check with:
+
+    apt-cache policy python3.13
+
+If it lists a candidate version, install it with `sudo apt install python3.13 python3.13-venv`. Otherwise install Python
+with [pyenv](https://github.com/pyenv/pyenv). It builds Python in your home folder, needs no root rights for Python
+itself, and leaves the system Python alone.
+
+First install the packages pyenv needs to build Python:
+
     sudo apt update
-    sudo apt install python3.13 python3.13-venv
+    sudo apt install build-essential curl git libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev \
+        libncursesw5-dev xz-utils tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev
 
-#### Linux (Ubuntu / Debian) using pyenv
+Then install pyenv and Python 3.13:
 
-This has the advantage of not requiring root privileges, and it does not install Python 3.13 system wide.
-
-    # Install pyenv:
     curl -fsSL https://pyenv.run | bash
-    # Install Python 3.13:
+
+Add these lines to the end of `~/.bashrc`, then open a new terminal:
+
+    export PYENV_ROOT="$HOME/.pyenv"
+    [[ -d $PYENV_ROOT/bin ]] && export PATH="$PYENV_ROOT/bin:$PATH"
+    eval "$(pyenv init - bash)"
+
+Then:
+
     pyenv install 3.13
+
+This does not change your default Python. In Setup below, you select 3.13 for the project folder only.
 
 ### Prerequisites
 
@@ -96,6 +113,13 @@ The quick way (needs Python 3.13; `winget install Python.Python.3.13`):
 #### macOS / Linux
 
 The quick way (needs `python3.13` on the PATH):
+
+If you installed Python with pyenv, first run `pyenv local 3.13` in the project folder, so that `python3.13` is found:
+
+    cd gillylab_squid_chromatophore
+    pyenv local 3.13
+
+Then:
 
     cd gillylab_squid_chromatophore
     ./setup.sh

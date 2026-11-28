@@ -40,3 +40,6 @@ videos/*
 # OS files
 .DS_Store
 Thumbs.db
+
+# pyenv local (Linux / macOS): which Python this folder uses
+.python-version
