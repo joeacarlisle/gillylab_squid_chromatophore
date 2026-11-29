@@ -34,67 +34,127 @@ you use on a computer without the dashboard.
 
 ### The Training tab
 
-Start the dashboard (`scripts\windows\chromatophore_dashboard.bat`) and open **6 Training**. Work down the page; each
-button runs one step, its output appears in the box at the bottom, and only one step runs at a time (**Stop** ends it).
+Start the dashboard (`scripts\windows\chromatophore_dashboard.bat`) and open **6 Training**. The page shows where
+everything goes, then five numbered sections and a Setup section. Each button runs one job; its output appears in the
+box at the bottom, and only one job runs at a time (**Stop** ends it). The switch **Working on: Training set / Test
+set** at the top says which set sections 1 to 3 work on.
 
-| Tab step | What it does | Same as |
+Where things go (shown at the top of the tab with this computer's folders):
+
+```
+C:\Users\<you>\gillylab_chromas\data\<video>.mp4         the video: only read, never copied or changed
+  -> 1  training\squid\train\images\<video>_f00100.png   frames you save (frame 100 of the video)
+  -> 2  training\squid\train\painted\<same name>.png     your paint (red); pictures for Paint in edit\<name>.png
+  -> 3  training\squid\train\masks\<same name>.png       masks: 0 = background, 1 = chromatophore (look black)
+  -> 4  gillylab_chromas\training_runs\<model name>\     the trained model (rf_segmentation_model_wrapper.pkl or .pth)
+  -> 5  scores, then the model is used in Run CHROMAS
+```
+
+| Section | What you do and see | Same as |
 |---|---|---|
-| **0. Before you start** | Says when training is worth it, and checks this computer: CHROMAS installed, the training patch applied, the supplied network found, an NVIDIA GPU or CPU only. **Check again** repeats it. | "What you need" |
-| **1. Training and test sets** | Chooses the training set and the test set: folders under `training\`, written *group/name* (default `squid/train` and `squid/test`). **Create** makes a new one. It counts the frames, paint layers, drafts edited since they were made, and masks of both, and warns when the two sets are the same folder. The switch **Training set / Test set** below it says which set steps 2 to 5 work on. | step 1 |
-| **2. Export frames** | Frames from a video, *spread over the video* (how many) or *at these seconds*, into `images\` of the set chosen by the switch. | `chromas_training.py frames` |
-| **3. Drafts** | A lookup table's guess, as a red paint layer in `painted\`, for every frame that has none yet. It records when each draft was made, so step 1 can count the ones you have edited. | `chromas_training.py draft` |
-| **4. Paint** | **Open the painted folder** (painting itself is done in GIMP or Fiji; *How to paint in GIMP* repeats step 2 below). **Painting rules** is a note saved with the set as `PAINTING_RULES.md`. | step 2 |
-| **5. Masks and check** | Converts the paint layers to masks and checks the pairs; it ends with *Ready for chromas train*. Do it for both sets. | `chromas_training.py masks` and `check` |
-| **6a. Random forest** | **Make crops**, then **Train random forest** (no GPU needed). | `chromas_training.py crops`, `chromas train -m rf` |
-| **6b. Neural network** | Fine-tunes the network: **Start from** (the supplied network, a network you trained, or ImageNet only), **Passes** (`-e`), **Validate every** (`-v`), **Run name**. Below it, the same command to copy to a GPU machine, and **Results of a run** shows `metrics_plot.png` and `predictions.png`. | step 4 |
-| **7. Score on the test set** | Scores any lookup table, random forests and networks on the test set and shows the mean Dice, IoU, precision, recall, chromatophores found and extra regions per method. The scores are also saved in the test set's folder as `scores_<date>_<time>.csv`. | step 5 |
-| **8. Use the model** | Chooses *neuralnet* (a `.pth`) or *randomforest* (a `.pkl`) in the Run CHROMAS form of the **Datasets** tab and puts the model in its *Model file* box. | "Using the trained network" |
+| **1. Get frames from a video** | Pick a video from the CHROMAS data folder, `gillylab_chromas\data\` (the box's title shows the folder; only the file names are listed), then *Spread over the video* (how many) or *At these seconds*. The tab shows the video's size, frame rate and length and which frames the choice gives, with an example file name. **Show these frames** shows them as pictures first; **Save these frames** saves them in `images\`. *Frames in this set* shows every frame of the set as a picture, with its paint in red and whether it has a mask; **Look** opens it in section 2. Frames you do not need: tick **remove** under them and press **Remove the ticked frames** twice (the first press only asks); it deletes the frame with its paint, mask and Paint picture, never the video. | `chromas_training.py frames` |
+| **2. Paint the chromatophores** | **Make drafts**: a lookup table's guess, as red paint, for every frame that has none yet. Choose a frame (or ◀ ▶) to see three pictures side by side: the **Frame**, its **Paint** in red, and its **Mask** (white = chromatophore). **Open this frame in Paint** opens it in Microsoft Paint ready to correct (see below); **Bring the paint back from Paint** copies what you saved into `painted\`. *Painting rules for this set* is a note saved with the set as `PAINTING_RULES.md`. | `chromas_training.py draft`, step 2 |
+| **3. Make the masks** | Brings back any paint saved in Paint, converts the paint to masks and checks the pairs; it ends with *Ready for chromas train*. Do it for both sets. | `chromas_training.py masks` and `check` |
+| **4. Train** | **Random forest** (no GPU needed): **Make crops**; *Which squares are cropped* shows each training frame with the squares drawn on it (orange = automatic, green = chosen by you: **click on the frame** to place a square, **Undo last square**, **Back to automatic**), and *The crops made* shows the crops as pictures. Then **Train random forest**, *Quick* (one forest of *Trees* trees, at most *Depth* deep; default 32 and 32: minutes) or *Search the best settings* (`chromas train -m rf`: hours). A progress bar, the step it is on and **Stop training** show while it trains. **Neural network** (folded away): *Start from* (the supplied network, a network you trained, or ImageNet only), *Passes* (`-e`), *Validate every* (`-v`), *Run name*, the same command to copy to a GPU machine, and *Results of a run* (`metrics_plot.png`, `predictions.png`). | `chromas_training.py crops`, `rf_quick_train.py` or `chromas train -m rf`; step 4 |
+| **5. Score and use** | Scores any lookup table, random forests and networks on the test set: mean Dice, IoU, precision, recall, chromatophores found and extra regions per method, also saved as `scores_<date>_<time>.csv` in the test set's folder. **Use it in Run CHROMAS** chooses *neuralnet* (`.pth`) or *randomforest* (`.pkl`) in the Datasets tab and puts the model in its *Model file* box. | step 5, "Using the trained network" |
+| **Setup** | Checks this computer (CHROMAS installed, the training patch, the supplied network, an NVIDIA GPU or CPU only; **Check again**), and chooses or creates the training and test sets: folders `training\<group>\<name>`, default `squid/train` and `squid/test`. | "What you need", step 1 |
+
+**Correcting the paint in Microsoft Paint from the tab.** Paint comes with Windows and has no layers, so the tab gives
+it one flat picture per frame: the frame with the current paint shown as a **red checkerboard** (every other pixel red),
+so you can still see the chromatophore under it.
+
+1. Choose the frame in section 2 and press **Open this frame in Paint**. The tab writes `edit\<name>.png` in the set's
+   folder and opens it in Paint.
+2. **Remove paint** that is not a chromatophore (the probe, smudges, debris, shadows): rub it out with the **Eraser**.
+   Painting over the checkerboard with any colour other than red removes it too.
+3. **Add a chromatophore the draft missed**: choose **red** in Paint's colours and fill it with the **Pencil** or a
+   **Brush**. Any strong red works, Paint's own red included. Zoom with Ctrl + mouse wheel; **Ctrl+Z** undoes a stroke.
+4. Save with **Ctrl+S**: same name, PNG. Not JPEG, which changes the colours.
+5. Press **Bring the paint back from Paint**. The *Paint* picture changes to what you painted (solid red), and counts
+   like *5 of 5 drafts edited* go up. Section 3 also brings paint back before making masks, so a forgotten press does no
+   harm.
+
+How it is read back: a checkerboard pixel that is no longer red means you painted over it, so that spot is removed;
+every red pixel counts as paint. The frame's own colours are toned down where they could pass for red, so the picture
+itself is never read as paint. Opening a frame again shows your corrections as the checkerboard. Any editor that saves
+PNG works the same way on `edit\<name>.png`, and paint made elsewhere (GIMP, Fiji) still works when saved as
+`painted\<same name>.png`, red on transparent, the same size as the frame.
 
 What the tab does for you, compared with the command line:
 
-* step 6b always passes `-c 2` (two classes), creates the output folder `training_runs\<run name>\` before the run, and
-  refuses a run name that is already used, so a run is never overwritten;
+* the network run always passes `-c 2` (two classes), creates the output folder `training_runs\<run name>\` before the
+  run, and refuses a run name that is already used, so a run is never overwritten;
 * it starts `chromas train` with Matplotlib set to draw off screen (`MPLBACKEND=Agg`), so the two preview windows should
   not open and wait (not yet confirmed on a real run on this laptop; see "Known problems");
 * models go where `chromas train` puts them, `gillylab_chromas\training_runs\<name>\`; CHROMAS itself is not changed.
 
-Keep the page open while a step runs. A network run that is stopped saves no network (CHROMAS writes it at the end).
+Keep the page open while a job runs. A network run that is stopped saves no network (CHROMAS writes it at the end).
 
 ### Example 1: fine-tune the network for the FASTEC recordings
 
-1. **0. Before you start**: check that the training patch and the supplied network show a tick. "No NVIDIA GPU" means
-   step 4 will run on the CPU: fine for a first try with few passes, slow for real work (see example 4).
-2. **1. Sets**: leave `squid/train` and `squid/test`, or type `fastec/train` in *New set*, press **Create**, then
+1. **Setup**: check that the training patch and the supplied network show a tick. "No NVIDIA GPU" means the network
+   will train on the CPU: fine for a first try with few passes, slow for real work (see example 4). Leave the sets
+   `squid/train` and `squid/test`, or type `fastec/train` in *New set (group/name)* and press **Create**, then
    `fastec/test` with the switch on *Test set*, and **Create** again.
-3. **2. Export frames**, switch on *Training set*: video `data/FASTEC-IL5-714_2024-07-10_000029_h264.mp4`, *Spread over
-   the video*, 8 frames, **Export frames**. Do the same for two or three other videos.
-4. Switch to *Test set* and export 2 frames from a video **not** used for training, for example at chosen seconds:
-   *At these seconds* `1.5 4`.
-5. **3. Drafts**, for each set: lookup table `FASTEC-IL5-714_2024-07-10_000029_h264_colorchromas.lookup_table.npz` (one the
-   colour picker saved), **Make drafts**.
-6. **4. Paint**: write the rules, for example *"Every chromatophore, small ones too, as large as its pigment in this
-   frame. Partly hidden: the visible part. Out of focus: leave out. The electrode, debris, bubbles: never."*, **Save the
-   rules**. **Open the painted folder** and correct every draft in GIMP. Step 1 shows, for example, *8 paint layers (8 of
-   8 drafts edited since they were made)* when all are done.
-7. **5. Masks and check**, for the training set, then for the test set. Both should end with *Ready for chromas train*.
-8. **6b**: *Start from* `supplied: sepia_2classes_fcn_resnet50.pth`, *Passes* 50, *Validate every* 5, *Run name*
-   `fastec_v1`, **Train the network**. When it finishes, choose `fastec_v1` in *Results of a run* and look at
-   `metrics_plot.png`: validation should improve and then level off.
-9. **7. Score**: lookup table `FASTEC-..._colorchromas.lookup_table.npz`, networks `supplied: ...` and
+2. **1. Get frames**, switch on *Training set*: video `FASTEC-IL5-714_2024-07-10_000029_h264.mp4`, *Spread over
+   the video*, 8 frames. **Show these frames** to look at them, then **Save these frames**. They appear under *Frames in
+   this set*, for example `frame 450 - not painted yet`. Do the same for two or three other videos.
+3. Switch to *Test set* and save 2 frames from a video **not** used for training, for example *At these seconds*
+   `1.5 4`.
+4. **2. Paint**, for each set: lookup table `FASTEC-IL5-714_2024-07-10_000029_h264_colorchromas.lookup_table.npz` (one
+   the colour picker saved), **Make drafts**. The gallery and the *Paint* picture now show the drafts in red. Write the
+   rules under *Painting rules for this set*, for example *"Every chromatophore, small ones too, as large as its pigment
+   in this frame. Partly hidden: the visible part. Out of focus: leave out. The electrode, debris, bubbles: never."*,
+   and **Save the rules**. Then, frame by frame (◀ ▶): **Open this frame in Paint**, erase what is not a
+   chromatophore and add missed ones in red, Ctrl+S, **Bring the paint back from Paint**. The counts at the top show, for example, *8 paint layers (8 of 8
+   drafts edited since they were made)* when all are done.
+5. **3. Make the masks**, for the training set, then for the test set. Both should end with *Ready for chromas train*,
+   and the *Mask* picture of each frame shows the chromatophores in white.
+6. **4. Train**, *Neural network*: *Start from* `supplied: sepia_2classes_fcn_resnet50.pth`, *Passes* 50, *Validate
+   every* 5, *Run name* `fastec_v1`, **Train the network**. When it finishes, choose `fastec_v1` in *Results of a run*
+   and look at `metrics_plot.png`: validation should improve and then level off.
+7. **5. Score**: lookup table `FASTEC-..._colorchromas.lookup_table.npz`, networks `supplied: ...` and
    `trained: fastec_v1/fcn_resnet50_50_best_model.pth`, **Score on the test set**.
-10. If the trained network wins (example 3), **8. Use the model**: choose `network: fastec_v1/...`, **Use it in Run
-    CHROMAS**, then run CHROMAS on a video in the Datasets tab and check its overlay video.
+8. If the trained network wins (example 3), choose `network: fastec_v1/...` under *Use it*, **Use it in Run CHROMAS**,
+   then run CHROMAS on a video in the Datasets tab and check its overlay video.
 
 ### Example 2: a random forest instead (no GPU)
 
-Steps 1 to 5 as in example 1, then **6a**: *Crop size* 512, *Crops per frame* 1, **Make crops** (into
-`training\fastec\train_crops\`); *Train on* Crops, *Model name* `rf_fastec_v1`, **Train random forest** (more than ten
-minutes on a small machine). Score it in step 7 under *Random forests*, next to lookup and the networks, and use it
-with step 8 (it sets *randomforest*).
+Sections 1 to 3 as in example 1, then **4. Train**, random forest:
+
+1. *Crop size* 512, *Crops per frame* 1. Under *Which squares are cropped*, look at each frame: the orange square is
+   where the masks hold the most chromatophores. To include the probe, debris or plain skin as well, click there on
+   the frame (green squares; each click adds one). **Make crops** (into `training\fastec\train_crops\`); *The crops
+   made* shows what the forest will learn from.
+2. *Train on* Crops, *Model name* `rf_fastec_v1`, **Quick**, *Trees* 32, *Depth* 32, **Train random forest**. A few
+   minutes; the bar shows the step it is on.
+3. Score it in section 5 under *Random forests*, next to lookup and the networks, and use it with **Use it in Run
+   CHROMAS** (it sets *randomforest*).
+
+**Quick or Search the best settings.** *Search the best settings* runs `chromas train -m rf`: it tries 144 settings 3
+times each (432 fits) on every pixel and keeps the best, usually 200 trees up to 25 deep. On this laptop that took
+about 4 h 20 min for 5 crops of 512 x 512, and the forest it made segmented a 598-frame video at 10-20 s per frame
+(about 2.5-3 hours). *Quick* trains one forest of 32 trees, 32 deep (CHROMAS's own setting when it does not search) in
+minutes, segments several times faster, and is the place to start: with few frames, more painted frames improve a
+forest far more than the search does. Both write the same kind of model file, `training_runs\<name>\
+rf_segmentation_model_wrapper.pkl`, used by Run CHROMAS and the scores in the same way.
+
+**Specks.** CHROMAS sets the smallest scale the forest looks at from the thinnest painted region in the masks. A
+1-pixel speck of paint (or a 1-pixel hole) makes it 0; the training then prints `sigma_min=0.00`, part of each pixel's
+description is invalid (the log fills with "divide by zero encountered in log2"), duplicate pixels are not removed and
+training takes far longer. So painted specks and holes under 4 pixels are left out of the crop masks (**Make crops**)
+and of the masks *Quick* trains on, and *Quick* never uses a scale under 0.5 pixel. The set's own masks are not
+changed. *Search the best settings* on *Full frames* uses the masks as they are: avoid it, or clean specks in Paint.
+
+From the command line, *Quick* is (in the squid project folder, with the CHROMAS Python):
+
+```
+C:\Users\<you>\gillylab_chromas\.venv\Scripts\python rf_quick_train.py training\squid\train_crops C:\Users\<you>\gillylab_chromas\training_runs\rf_quick_v1 --trees 32 --depth 32
+```
 
 ### Example 3: reading the scores
 
-Step 7 shows one row per method, for example (made-up numbers, to show how to read it):
+Section 5 shows one row per method, for example (made-up numbers, to show how to read it):
 
 | method | Dice | IoU | precision | recall | found | extra |
 |---|---|---|---|---|---|---|
@@ -109,13 +169,14 @@ trained row were no better than lookup, keep lookup.
 
 ### Example 4: train on a GPU machine, use the result here
 
-1. Do steps 1 to 5 in the tab, then copy the training set folder (for example `training\fastec\train\`) to the GPU
+1. Do sections 1 to 3 in the tab, then copy the training set folder (for example `training\fastec\train\`) to the GPU
    machine, which needs the same CHROMAS install with the training patch and `model_weights\`.
-2. Under **6b**, the line *On a GPU machine instead* shows the command for the settings you chose. On the GPU machine,
-   change its paths to that machine's folders, create the output folder, and run it (the same command as step 4 below).
+2. Under **4. Train**, *Neural network*, the line *On a GPU machine instead* shows the command for the settings you
+   chose. On the GPU machine, change its paths to that machine's folders, create the output folder, and run it (the
+   same command as step 4 below).
 3. Copy the whole run folder back into `gillylab_chromas\training_runs\` on this laptop (it must hold
    `fcn_resnet50_<passes>_best_model.pth`). Press **Refresh lists**: it appears in *Results of a run*, *Start from*,
-   step 7 and step 8 like a run made here.
+   and section 5 like a run made here.
 
 ---
 
@@ -276,7 +337,7 @@ no GPU. Then check the effect on the actual question: run CHROMAS on a test vide
 solid.
 
 **Using the trained network.** In the dashboard's **Datasets** tab (Run CHROMAS form) choose *neuralnet* and put the new `.pth` file in the
-*Model file* box (step 8 of the **Training** tab does both for you), or on the command line:
+*Model file* box (**Use it in Run CHROMAS** in section 5 of the **Training** tab does both for you), or on the command line:
 
 ```
 python chromas_bridge.py run <video> --method neuralnet --weights <chromas folder>\training_runs\squid_v1\fcn_resnet50_50_best_model.pth
@@ -287,7 +348,7 @@ python chromas_bridge.py run <video> --method neuralnet --weights <chromas folde
 ## CPU or GPU: which PyTorch
 
 `setup.bat` installs the **CPU-only build** of PyTorch in the CHROMAS environment (`2.15.0+cpu`), because it is a much
-smaller download. That build can never use a GPU, even on a computer that has one; step 0 of the Training tab says so,
+smaller download. That build can never use a GPU, even on a computer that has one; the Setup section of the Training tab says so,
 and *Use GPU* in the Datasets tab is greyed out.
 
 **On a computer without an NVIDIA graphics card, keep the CPU build.** A CUDA build would also run on the CPU there, so
@@ -320,8 +381,10 @@ installed `torchvision 0.29.2` and `torchaudio 2.11.1` work with any PyTorch 2.1
    ```
 
    `2.15.0+cu132 13.2 True` means the GPU is ready; `False` means no usable card or driver (it then runs on the CPU).
-4. **Restart the dashboard.** Step 0 of the Training tab shows the card with a tick, and *Use GPU* in the Datasets tab
-   can be ticked again.
+4. **Restart the dashboard.** The Setup section of the Training tab shows the card with a tick. *Use GPU* in the Datasets tab
+   first reads "checking for an NVIDIA GPU ..." for a few seconds, then "NVIDIA GPU found" and can be ticked. If it
+   reads "off: no NVIDIA GPU found; check the board and its driver", PyTorch cannot reach the card: check that
+   `nvidia-smi` lists it and that the NVIDIA driver is up to date.
 
 **To go back to the CPU build:**
 
@@ -373,5 +436,6 @@ not been made yet on this laptop.
 
 `chromas_training.py` was tested on a squid skin video (frames, drafts, masks, check); its masks have the same format
 as the masks in CHROMAS's own training set. `chromas_score_segmentation.py` was tested with the lookup method. The
-Training tab was tested with its steps 1 to 5 on a real video and with steps 6 to 8 against a stand-in for CHROMAS; a
+Training tab was tested with its sections 1 to 3 on a real video (the pictures, and the Paint pictures written and read
+back after simulated erasing and red strokes; Paint itself was not started in the test) and with sections 4 and 5 against a stand-in for CHROMAS; a
 real network training run from the tab has not been made yet.

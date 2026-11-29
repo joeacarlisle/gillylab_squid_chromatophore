@@ -37,6 +37,14 @@ import numpy as np
 MIN_SIDE = 512                      # CHROMAS training windows are 512 x 512
 
 
+def frame_indices(fps, total, n=10, times=None):
+    """Frame numbers export_frames takes: at the given times (seconds), or n spread over the video (not the very
+    first and last frame)."""
+    if times:
+        return sorted({min(total - 1, max(0, int(round(t * fps)))) for t in times})
+    return sorted({int(round(x)) for x in np.linspace(0, total - 1, n + 2)[1:-1]})
+
+
 def export_frames(video, out_dir, n=10, times=None):
     video, out = Path(video), Path(out_dir) / 'images'
     out.mkdir(parents=True, exist_ok=True)
@@ -45,10 +53,7 @@ def export_frames(video, out_dir, n=10, times=None):
         raise SystemExit(f'Cannot open {video}')
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    if times:
-        idx = sorted({min(total - 1, max(0, int(round(t * fps)))) for t in times})
-    else:
-        idx = sorted({int(round(x)) for x in np.linspace(0, total - 1, n + 2)[1:-1]})
+    idx = frame_indices(fps, total, n, times)
     written = []
     for i in idx:
         cap.set(cv2.CAP_PROP_POS_FRAMES, i)
@@ -122,11 +127,65 @@ def convert_masks(out_dir):
     print(f'{n} mask(s) written to {masks} (0 = background, 1 = chromatophore; they look black in a viewer).')
 
 
-def make_crops(out_dir, size=512, per_frame=1):
-    """Cut `per_frame` crops of size x size per image, where the mask holds the most separate chromatophores.
+def clean_specks(mask, min_speck=4):
+    """The mask (0/1) without painted specks and background holes smaller than min_speck pixels.  CHROMAS's random
+    forest sets its smallest scale from the thinnest painted region; a 1-pixel speck makes that scale 0."""
+    if min_speck <= 1:
+        return mask
+    out = (mask > 0).astype(np.uint8)
+    for value in (1, 0):                         # specks of paint, then holes in the paint
+        n, lab, stats, _ = cv2.connectedComponentsWithStats((out == value).astype(np.uint8), connectivity=8)
+        small = np.zeros(n, bool)
+        small[1:] = stats[1:, cv2.CC_STAT_AREA] < min_speck
+        out[small[lab]] = 1 - value
+    return out
+
+
+def _count(win):
+    return cv2.connectedComponents((win == 1).astype(np.uint8))[0] - 1
+
+
+def auto_crops(m, size=512, per_frame=1):
+    """Top-left corners (x, y, chromatophores) of the `per_frame` size x size squares of mask m that hold the most
+    separate chromatophores, not overlapping."""
+    h, w = m.shape
+    if min(h, w) < size:
+        return []
+    step = max(32, size // 8)
+    found = []
+    for y in range(0, h - size + 1, step):
+        for x in range(0, w - size + 1, step):
+            win = (m[y:y + size, x:x + size] == 1).astype(np.uint8)
+            n = cv2.connectedComponents(win)[0] - 1
+            if n:
+                found.append((n + 50 * float(win.mean()), x, y, n))
+    found.sort(reverse=True)
+    chosen = []
+    for sc, x, y, n in found:
+        if all(abs(x - cx) >= size or abs(y - cy) >= size for _, cx, cy, _ in chosen):
+            chosen.append((sc, x, y, n))
+        if len(chosen) == per_frame:
+            break
+    return [(x, y, n) for _, x, y, n in chosen]
+
+
+def placed_crop(m, centre, size=512):
+    """Top-left corner (x, y, chromatophores) of the size x size square centred on `centre` (x, y), kept inside."""
+    h, w = m.shape
+    x = int(min(max(round(centre[0] - size / 2), 0), w - size))
+    y = int(min(max(round(centre[1] - size / 2), 0), h - size))
+    return x, y, _count(m[y:y + size, x:x + size])
+
+
+def make_crops(out_dir, size=512, per_frame=1, chosen=None, min_speck=4):
+    """Cut size x size crops of each image and its mask: the `per_frame` squares where the mask holds the most separate
+    chromatophores, or, for a frame listed in `chosen` ({image name: [(centre x, centre y), ...]}), the squares
+    centred there (chosen by hand in the Training tab).  Painted specks and holes under min_speck pixels are left out
+    of the crop masks (see clean_specks); the set's own masks are not changed.
 
     Writes OUT_DIR_crops/images and OUT_DIR_crops/masks (earlier crops there are replaced); returns the folder."""
     out_dir = Path(out_dir)
+    chosen = chosen or {}
     dest = out_dir.parent / (out_dir.name + '_crops')
     for sub in ('images', 'masks'):
         (dest / sub).mkdir(parents=True, exist_ok=True)
@@ -145,26 +204,13 @@ def make_crops(out_dir, size=512, per_frame=1):
         if min(h, w) < size:
             print(f'{p.name}: smaller than {size} px, skipped')
             continue
-        step = max(32, size // 8)
-        found = []
-        for y in range(0, h - size + 1, step):
-            for x in range(0, w - size + 1, step):
-                win = (m[y:y + size, x:x + size] == 1).astype(np.uint8)
-                n = cv2.connectedComponents(win)[0] - 1
-                if n:
-                    found.append((n + 50 * float(win.mean()), x, y, n))
-        found.sort(reverse=True)
-        chosen = []
-        for sc, x, y, n in found:
-            if all(abs(x - cx) >= size or abs(y - cy) >= size for _, cx, cy, _ in chosen):
-                chosen.append((sc, x, y, n))
-            if len(chosen) == per_frame:
-                break
-        for i, (_, x, y, n) in enumerate(chosen):
-            name = p.name if per_frame == 1 else f'{p.stem}_c{i}.png'
+        by_hand = bool(chosen.get(p.name))
+        spots = [placed_crop(m, c, size) for c in chosen[p.name]] if by_hand else auto_crops(m, size, per_frame)
+        for i, (x, y, n) in enumerate(spots):
+            name = p.name if len(spots) == 1 else f'{p.stem}_c{i}.png'
             cv2.imwrite(str(dest / 'images' / name), img[y:y + size, x:x + size])
-            cv2.imwrite(str(dest / 'masks' / name), m[y:y + size, x:x + size])
-            print(f'{name}: crop at x {x}, y {y}, {n} chromatophores')
+            cv2.imwrite(str(dest / 'masks' / name), clean_specks(m[y:y + size, x:x + size], min_speck))
+            print(f'{name}: crop at x {x}, y {y}, {n} chromatophores' + (' (chosen by hand)' if by_hand else ''))
             n_written += 1
     print(f'{n_written} crop(s) of {size} x {size} in {dest}')
     return dest

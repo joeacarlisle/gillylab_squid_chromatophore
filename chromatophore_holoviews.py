@@ -370,9 +370,27 @@ signal_page = pn.Column(
     pn.pane.Markdown('## Tracking'), _wide(view_tracking),
     pn.pane.Markdown('## Setup'), _wide(view_setup), sizing_mode='stretch_width')
 dataset_sel, dataset_info, _ = dataset_state.make_selector()
-TAB_VIEWS = [('1 Video', video_panel()), ('2 Datasets', datasets_panel(dataset_sel)), ('3 Chromatophores', chromas_panel(dataset_sel)),
-             ('4 Activation', activation_panel(dataset_sel)), ('5 Advanced analytics', supplemental_panel(dataset_sel)),
-             ('6 Training', training_panel()), ('Signal', signal_page)]
+
+
+class _LazyTab(pn.Column):
+    """A tab that is built the first time it is opened, so opening the page only builds the tab shown first."""
+
+    def __init__(self, build, **kw):
+        super().__init__(pn.pane.Markdown('*Loading this tab ...*'), sizing_mode='stretch_width', **kw)
+        self._build = build
+
+    def build(self):
+        if self._build is not None:
+            build, self._build = self._build, None
+            self.objects = [build()]
+
+
+FIRST_TAB = 1                   # Datasets: built with the page; the others when first opened
+TAB_VIEWS = [('1 Video', _LazyTab(video_panel)), ('2 Datasets', datasets_panel(dataset_sel)),
+             ('3 Chromatophores', _LazyTab(lambda: chromas_panel(dataset_sel))),
+             ('4 Activation', _LazyTab(lambda: activation_panel(dataset_sel))),
+             ('5 Advanced analytics', _LazyTab(lambda: supplemental_panel(dataset_sel))),
+             ('6 Training', _LazyTab(training_panel)), ('Signal', signal_page)]
 
 BANNER_SYNTHETIC = ('**Prototype.** This video is synthetic (two drawn shapes with known flashing and flickering), so the '
                     'results can be checked against the truth. Real footage will need ROI boxes and tuned thresholds.')
@@ -399,7 +417,7 @@ CHROMAS_TABS = (0, 1, 2, 3, 4, 5)
 # One flat Column: with the video and summary in a nested Column, Bokeh 3.9 drew the responsive plots below them
 # with no width (empty plots).
 TAB_VIEWS[-1] = ('Signal', pn.Column(banner, top, *signal_page.objects, sizing_mode='stretch_width'))
-tabs = pn.Tabs(*TAB_VIEWS, active=1, dynamic=True, sizing_mode='stretch_width')
+tabs = pn.Tabs(*TAB_VIEWS, active=FIRST_TAB, dynamic=True, sizing_mode='stretch_width')
 # ── Add a video: point to a file and play it ─────────────────────────────────────────────────────────────────────
 # The analysis runs in main.py (another process), which cannot write the database while this page holds it open
 # read-only. So the connection is closed while main.py runs, then opened again. The job runs in a thread and a periodic
@@ -514,6 +532,9 @@ NO_SIDEBAR_TABS = (0, 1, 5)    # Video, Datasets and Training use neither the da
 
 
 def _on_tab(*_):
+    view = TAB_VIEWS[tabs.active][1]
+    if isinstance(view, _LazyTab):
+        view.build()
     quiet = tabs.active in NO_SIDEBAR_TABS
     flashing = tabs.active not in CHROMAS_TABS
     flashing_side.visible = flashing and not quiet

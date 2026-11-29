@@ -129,10 +129,36 @@ def run_form():
     minchunk_in = pn.widgets.IntInput(name='Min chunk (frames)', value=st['min_chunk_frames'], step=10, start=10, width=140)
     gpu_in = pn.widgets.Checkbox(name='Use GPU', value=False)
     _torch = cb.torch_build(st)
+    _gpu = {'checked': True, 'found': None}
     if _torch is not None and not _torch['cuda']:
         # --gpu switches CHROMAS to a GPU-only path with no CPU fallback: with a CPU-only PyTorch the run would fail
         gpu_in.disabled = True
         gpu_in.name = f'Use GPU (off: PyTorch {_torch["version"]} in CHROMAS is CPU-only)'
+    elif _torch is not None:
+        # a GPU build of PyTorch: check in the background that it can reach an NVIDIA GPU (a few seconds, once)
+        gpu_in.disabled = True
+        gpu_in.name = 'Use GPU (checking for an NVIDIA GPU ...)'
+        _gpu['checked'] = False
+
+        def _check_gpu():
+            _gpu['found'] = cb.gpu_available(st)
+            _gpu['checked'] = True
+        threading.Thread(target=_check_gpu, daemon=True).start()
+
+    def _show_gpu():
+        if not _gpu['checked'] or _torch is None or not _torch['cuda']:
+            return
+        if _gpu['found'] is True:
+            gpu_in.disabled = False
+            gpu_in.name = 'Use GPU (NVIDIA GPU found)'
+        elif _gpu['found'] is False:
+            gpu_in.value = False
+            gpu_in.disabled = True
+            gpu_in.name = 'Use GPU (off: no NVIDIA GPU found; check the board and its driver)'
+        else:
+            gpu_in.disabled = False
+            gpu_in.name = 'Use GPU (could not check for a GPU)'
+    gpu_poller = dataset_state.poll_while_running(_show_gpu, lambda: not _gpu['checked'], period=1000)
     weights_in = pn.widgets.TextInput(name='Model file (neuralnet: .pth, empty = models/ folder; randomforest: your trained .pkl, required)', value='', width=420)
     if pn.state.curdoc is None:
         _RUN_FORM_NO_DOC['form'] = (method_in, weights_in)
@@ -158,6 +184,8 @@ def run_form():
         def log(line):
             with _job_lock:
                 _job['log'].append(line)
+                if line.startswith('> '):
+                    _job['cmd'] = line                   # the step running now, even after many output lines
         try:
             name = cb.run_and_import(video, name=name or None, method=method, focus_threshold=focus, gpu=gpu,
                                      weights=weights or None, log=log, new_lookup=new_lookup, min_chunk_frames=minchunk)
@@ -185,7 +213,7 @@ def run_form():
         new_lookup = method_in.value == 'lookup' and not weights
         with _job_lock:
             _job.update(running=True, log=[], status='Running CHROMAS. A long video can take hours; this page stays usable.',
-                        started=time.time(), stopping=False)
+                        started=time.time(), stopping=False, cmd='')
         cb.clear_stop()
         poller()
         threading.Thread(target=_work, daemon=True,
@@ -256,16 +284,33 @@ def run_form():
         stop_btn.disabled = _job['stopping']
         if running:
             secs = int(time.time() - _job['started'])
-            step = next((l for l in reversed(lines) if l.startswith('> ')), '')
+            step = _job.get('cmd', '')
             pct = None                                  # chromas prints "(37.50%)" or a tqdm bar for the step it is on
             for l in reversed(lines[-3:]):
                 m = re.search(r'(\d+(?:\.\d+)?)\s*%', l)
                 if m:
                     pct = min(100.0, float(m.group(1)))
                     break
+            seg = None                                  # frames segmented so far, counted in the dataset being written
+            m = re.search(r'--output-name (.+?\.zarr)', step) if re.search(r'chromas(\.exe)? run ', step) else None
+            if m:
+                seg = cb.segmentation_progress(m.group(1))
+            elapsed = f'{secs // 3600}:{secs // 60 % 60:02d}:{secs % 60:02d}'
+            what = ''
+            if seg and seg[0] < seg[1]:
+                pct = 100.0 * seg[0] / seg[1]
+                what = f' - segmenting: {seg[0]} of {seg[1]} frames'
+                if seg[0] > 5:
+                    left = secs * (seg[1] - seg[0]) / seg[0]   # rough: includes the time before segmentation started
+                    what += f', about {int(left // 60)} min left for this step'
+            elif seg:
+                what = ' - segmentation done; registering, stitching and measuring areas'
+                pct = None
+            elif step:
+                what = ' - ' + Path(step[2:].split(' ')[0]).stem + ' ' + ' '.join(step[2:].split(' ')[1:2])
             job_bar.value = int(pct) if pct is not None else None   # None: a moving bar, progress unknown
-            text = f'**Working: running CHROMAS** - {secs // 60}:{secs % 60:02d} elapsed' + (' - starting' if not step else '')
-            if pct is not None:
+            text = f'**Working: running CHROMAS** - {elapsed} elapsed' + (what if step else ' - starting')
+            if pct is not None and not seg:
                 text += f' - this step {pct:.0f}%'
             job_text.object = '**Stopping ...** the process is being ended' if _job['stopping'] else text
         if not running:
@@ -275,6 +320,7 @@ def run_form():
 
     if pn.state.curdoc is not None:               # periodic updates only exist inside a running server
         pn.state.onload(lambda: (_poll(), poller() if _job['running'] else None))   # show a run already going
+        pn.state.onload(lambda: (_show_gpu(), gpu_poller() if not _gpu['checked'] else None))
 
     setup_note = (pn.pane.Alert('CHROMAS is not set up: ' + '; '.join(problems), alert_type='warning',
                                 sizing_mode='stretch_width') if problems else

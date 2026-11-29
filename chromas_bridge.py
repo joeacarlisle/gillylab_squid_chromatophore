@@ -47,6 +47,29 @@ _NOISE = re.compile(r'UserWarning: The parameter .* is used more than once|^\s+(
                     # a warning for every frame, which does not affect the video this dashboard plays
                     r'cap_ffmpeg\.cpp:\d+ write FFmpeg: Failed to write frame')
 
+# Python warnings ("...py:173: RuntimeWarning: ...", "UserWarning: ..."): a forest run prints thousands of them
+_WARNING = re.compile(r'^\S.*\.py:\d+: \w*Warning: |^\s*warnings\.warn\(')
+
+
+def segmentation_progress(zarr_path):
+    """(frames segmented, frames in total, chunk number being segmented) of a CHROMAS run still writing zarr_path,
+    counted from its segmentation files; None when there is nothing to count yet."""
+    done = total = 0
+    current = None
+    try:
+        chunks = sorted(Path(zarr_path).glob('chunk_*/segmentation/.zarray'),
+                        key=lambda p: int(p.parent.parent.name.split('_')[-1]))
+        for meta in chunks:
+            n = json.loads(meta.read_text(encoding='utf-8'))['shape'][0]
+            got = sum(1 for f in os.scandir(meta.parent) if not f.name.startswith('.'))
+            done, total = done + min(got, n), total + n
+            if got < n and current is None:
+                current = int(meta.parent.parent.name.split('_')[-1])
+    except (OSError, ValueError, KeyError):
+        return None
+    return (done, total, current) if total else None
+
+
 # The lookup method labels pixels by colour from a few clicked points.  CHROMAS treats the FIRST clicked colour as
 # background and every later one as chromatophore.  Clicking a chromatophore first (or background again later) labels
 # almost the whole frame as chromatophore (89-99.7% in the failed runs), and the tracking step then finds none.
@@ -198,12 +221,29 @@ def _stream(cmd, cwd, log, stop_on=None, extra_env=None):
         already = _stop['flag']
     if already:                                           # Stop was pressed while the process was starting
         _kill_tree(proc)
-    full = PROCESSED_DIR / 'chromas_last_run.log'      # complete unfiltered output, for troubleshooting
+    full = PROCESSED_DIR / 'chromas_last_run.log'      # the output, for troubleshooting (repeated warnings once)
+    seen, repeats, after_warning = set(), 0, None     # after_warning: None, or whether that warning was a repeat
     try:
         with open(full, 'a', encoding='utf-8') as fh:
             fh.write('\n> ' + ' '.join(str(c) for c in cmd) + '\n')
             for line in proc.stdout:
                 line = line.rstrip()
+                if _WARNING.search(line):
+                    # a Python warning: its text line, then the indented source line it points at.  Shown nowhere
+                    # in the dashboard; written to the log file the first time only
+                    after_warning = line in seen
+                    if after_warning:
+                        repeats += 1
+                    else:
+                        seen.add(line)
+                        fh.write(line + '\n')
+                    continue
+                if after_warning is not None and line[:1].isspace():
+                    if not after_warning:
+                        fh.write(line + '\n')
+                    after_warning = None
+                    continue
+                after_warning = None
                 fh.write(line + '\n')
                 if line and not _NOISE.search(line):
                     log(line)
@@ -214,6 +254,8 @@ def _stream(cmd, cwd, log, stop_on=None, extra_env=None):
                     proc.wait()
                     raise RuntimeError(problem)
             code = proc.wait()
+            if repeats:
+                fh.write(f'({repeats} repeated warnings not written again)\n')
             with _stop_lock:
                 stopped = _stop['flag']
             if stopped:
@@ -624,8 +666,16 @@ def training_runs_dir(st=None):
     return (st or settings())['home'] / 'training_runs'
 
 
-def train_forest(input_dir, name, log=print):
-    """Train a random forest segmentation model with `chromas train -m rf` on a folder with images/ and masks/.
+# Quick forest: CHROMAS's own training function with its settings search off (one forest of 32 trees, depth 32), run in
+# the CHROMAS Python.  `chromas train -m rf` always searches 144 settings 3 times (432 fits), which takes hours.
+QUICK_FOREST_SCRIPT = BASE_DIR / 'rf_quick_train.py'   # runs in the CHROMAS Python: one forest, no settings search
+
+
+def train_forest(input_dir, name, log=print, quick=False, trees=32, depth=32, min_speck=4):
+    """Train a random forest segmentation model on a folder with images/ and masks/: with `chromas train -m rf`
+    (searches the best settings: hours), or, when `quick`, with rf_quick_train.py in the CHROMAS Python: one forest
+    of `trees` trees at most `depth` deep (0 = no limit), CHROMAS's own training functions, painted specks under
+    `min_speck` pixels left out (minutes).  Both write the same kind of model file.
 
     The model is saved in <CHROMAS folder>/training_runs/<name>/; returns the path of the .pkl file."""
     st = settings()
@@ -639,10 +689,15 @@ def train_forest(input_dir, name, log=print):
     out = training_runs_dir(st) / name
     if (out / RF_MODEL_NAME).exists():
         raise RuntimeError(f'A model called "{name}" already exists. Choose another name.')
-    _stream([st['chromas_exe'], 'train', input_dir, '-m', 'rf', '-o', out], st['home'], log,
-            extra_env={'MPLBACKEND': 'Agg'})
+    if quick:
+        out.mkdir(parents=True, exist_ok=True)
+        _stream([st['python_exe'], QUICK_FOREST_SCRIPT, input_dir, out, '--trees', int(trees), '--depth', int(depth),
+                 '--min-speck', int(min_speck)], st['home'], log, extra_env={'MPLBACKEND': 'Agg'})
+    else:
+        _stream([st['chromas_exe'], 'train', input_dir, '-m', 'rf', '-o', out], st['home'], log,
+                extra_env={'MPLBACKEND': 'Agg'})
     if not (out / RF_MODEL_NAME).exists():
-        raise RuntimeError('chromas finished but did not write the model file; see the output above.')
+        raise RuntimeError('the training finished but did not write the model file; see the output above.')
     return out / RF_MODEL_NAME
 
 
@@ -700,6 +755,33 @@ def torch_build(st=None):
         return {'version': ver.group(1) if ver else '',
                 'cuda': None if not cuda or cuda.group(1) == 'None' else cuda.group(1).strip("'")}
     return None
+
+
+_GPU_CHECK = {}
+_GPU_LOCK = threading.Lock()
+
+
+def gpu_available(st=None):
+    """True if the CHROMAS PyTorch can use an NVIDIA GPU on this computer, False if not, None if the check failed.
+    Asks the CHROMAS Python (a few seconds: it imports torch); the answer is kept until the dashboard restarts, since
+    the board and driver do not change while it runs."""
+    st = st or settings()
+    key = str(st['python_exe'])
+    with _GPU_LOCK:
+        if key in _GPU_CHECK:
+            return _GPU_CHECK[key]
+    code = 'import torch; print(torch.cuda.is_available())'
+    try:
+        r = subprocess.run([key, '-c', code], cwd=str(st['home']), capture_output=True, text=True, timeout=180,
+                           encoding='utf-8', errors='replace')
+        last = (r.stdout.strip().splitlines() or [''])[-1]
+        ok = True if last == 'True' else False if last == 'False' else None
+    except Exception:
+        ok = None
+    with _GPU_LOCK:
+        if ok is not None:
+            _GPU_CHECK[key] = ok
+    return ok
 
 
 def training_readiness(st=None):

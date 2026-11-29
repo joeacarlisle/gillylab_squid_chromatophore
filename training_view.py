@@ -6,13 +6,18 @@ The random forest and the neural network learn from the same hand-painted frames
     1 training and test sets  folders under training/ with images/, painted/ and masks/
     2 export frames           chromas_training.export_frames
     3 drafts                  chromas_training.draft_masks (a lookup table's guess, to correct by hand)
-    4 paint                   by hand in GIMP or Fiji: the one step the dashboard cannot do; it opens the folder,
-                              keeps the painting rules and counts the drafts edited
+    4 paint                   by hand in Microsoft Paint: "Open this frame in Paint" writes the frame with its paint
+                              as a red checkerboard (paint_edit.py) and starts Paint; "Bring the paint back" turns
+                              the saved picture into painted/<name>.png.  Fiji or any editor also works, on painted/ directly
     5 masks and check         chromas_training.convert_masks + check
     6a random forest          chromas_training.make_crops + `chromas train -m rf`   (chromas_bridge.train_forest)
     6b neural network         `chromas train -m fcn_resnet50 -c 2 --weights ...`     (chromas_bridge.train_network)
     7 score on test frames    chromas_score_segmentation.py: lookup, forests and networks on frames they never saw
     8 use the model           puts it in the Run CHROMAS form of the Datasets tab
+
+The tab shows these as five sections (1 frames, 2 paint, 3 masks, 4 train, 5 score and use, plus setup), with pictures
+along the way: the frames a video will give before saving them, the frames of the set, and for one frame the frame, its
+paint and its mask.  Videos come only from the CHROMAS data folder and are read where they are: never copied.
 
 CHROMAS itself is not changed: models go to <CHROMAS folder>/training_runs/<name>/, where `chromas train` puts them.
 """
@@ -24,20 +29,107 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
+import holoviews as hv
+import numpy as np
 import pandas as pd
 import panel as pn
 
 import chromas_bridge as cb
 import chromas_training as ct
 import dataset_state
+import paint_edit as pe
 import rf_training_view as rtv
 
 TRAIN_ROOT = rtv.TRAIN_ROOT
 DEFAULT_TRAIN, DEFAULT_TEST = 'squid/train', 'squid/test'
 DRAFT_TIMES = '.draft_times.json'       # in painted/: when each draft was made, to count the drafts edited since
+CROPS_FILE = 'crops.json'                # in the training set's folder: crop squares chosen by hand (centres)
 RULES_FILE = 'PAINTING_RULES.md'        # in the set's folder: what counts as a chromatophore, kept with the frames
 NO_START = '(ImageNet only: needs far more frames)'
 SET_NAME = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+GALLERY_MAX = 40
+_PICS = {}                              # (file, mtime, kind, width) -> JPEG bytes
+
+
+def _jpg(img, width):
+    h, w = img.shape[:2]
+    if w > width:
+        img = cv2.resize(img, (width, max(1, round(h * width / w))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return buf.tobytes() if ok else b''
+
+
+def picture(path, kind='frame', width=520, paint=None):
+    """JPEG bytes of a training picture, cached by file and time: kind 'frame' (the picture), 'paint' (the frame,
+    paler, with the paint layer in red) or 'mask' (the mask: white = chromatophore = 1, black = background = 0)."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    extra = paint.stat().st_mtime if paint is not None and paint.exists() else 0
+    key = (str(path), path.stat().st_mtime, extra, kind, width)
+    if key in _PICS:
+        return _PICS[key]
+    if kind == 'mask':
+        m = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if m is None:
+            return None
+        m = m if m.ndim == 2 else m[..., 0]
+        img = cv2.cvtColor(((m > 0) * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    else:
+        img = cv2.imread(str(path))
+        if img is None:
+            return None
+        if kind == 'paint':
+            layer = cv2.imread(str(paint), cv2.IMREAD_UNCHANGED) if paint is not None and paint.exists() else None
+            img = (img * 0.75 + 255 * 0.25).astype(np.uint8)
+            if layer is not None and layer.shape[:2] == img.shape[:2]:
+                on = pe.painted(layer)
+                img[on] = (img[on] * 0.35 + np.array([0, 0, 255]) * 0.65).astype(np.uint8)
+    out = _jpg(img, width)
+    if len(_PICS) > 400:
+        _PICS.clear()
+    _PICS[key] = out
+    return out
+
+
+def _pic(data, caption, width):
+    if not data:
+        return pn.Column(pn.pane.Markdown(f'*{caption}*', width=width), width=width)
+    return pn.Column(pn.pane.JPG(data, width=width), pn.pane.Markdown(caption, width=width, margin=(0, 5)), width=width)
+
+
+_VIDEO_INFO = {}
+
+
+def video_info(path):
+    """{'w', 'h', 'fps', 'frames'} of a video (cached), or None."""
+    try:
+        key = (path, Path(path).stat().st_mtime)
+    except OSError:
+        return None
+    if key not in _VIDEO_INFO:
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return None
+        _VIDEO_INFO[key] = {'w': int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), 'h': int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                            'fps': cap.get(cv2.CAP_PROP_FPS) or 25.0, 'frames': int(cap.get(cv2.CAP_PROP_FRAME_COUNT))}
+        cap.release()
+    return _VIDEO_INFO[key]
+
+
+def data_videos(st):
+    """Videos in the CHROMAS data folder only: {file name: full path}.  CHROMAS's own work files are left out."""
+    d = st['data_dir']
+    if not d.is_dir():
+        return {}
+    return {p.name: str(p) for p in sorted(d.iterdir(), key=lambda p: p.name.lower())
+            if p.is_file() and p.suffix.lower() in cb.VIDEO_EXTS and not any(k in p.name for k in rtv.VIDEO_SKIP)}
+
+
+def frame_label(name):
+    m = re.search(r'_f(\d+)$', Path(name).stem)
+    return f'frame {int(m.group(1))}' if m else Path(name).stem
 
 
 def all_sets():
@@ -94,23 +186,24 @@ class TrainingTab:
         self.new_btn = pn.widgets.Button(name='Create', width=80)
         self.progress = pn.pane.Markdown('', sizing_mode='stretch_width')
         self.refresh_btn = pn.widgets.Button(name='Refresh lists', width=120)
-        self.stop_btn = pn.widgets.Button(name='Stop', button_type='danger', width=80)
         # which set steps 2 to 5 work on
         self.target = pn.widgets.RadioButtonGroup(name='Work on', options=['Training set', 'Test set'],
                                                   value='Training set', button_type='primary', button_style='outline',
                                                   width=260)
         # 2
-        self.video_in = pn.widgets.Select(name='Video', options={}, width=340)
+        self.video_in = pn.widgets.Select(name='Video', options={}, width=420)
         self.how_in = pn.widgets.RadioButtonGroup(name='Which frames', options=['Spread over the video', 'At these seconds'],
                                                   value='Spread over the video', width=330)
         self.n_in = pn.widgets.Select(name='Frames', options=[1, 2, 3, 4, 5, 6, 8, 10, 15, 20], value=5, width=90)
         self.times_in = pn.widgets.TextInput(name='Seconds', placeholder='e.g. 0 3 4.5 10', width=180, visible=False)
-        self.frames_btn = pn.widgets.Button(name='Export frames', button_type='primary', width=150)
+        self.frames_btn = pn.widgets.Button(name='Save these frames', button_type='primary', width=160)
         # 3
         self.lookup_in = pn.widgets.Select(name='Lookup table for the drafts', options={}, width=340)
         self.draft_btn = pn.widgets.Button(name='Make drafts', button_type='primary', width=140)
         # 4
         self.open_btn = pn.widgets.Button(name='Open the painted folder', width=200)
+        self.paint_btn = pn.widgets.Button(name='Open this frame in Paint', button_type='primary', width=210)
+        self.back_btn = pn.widgets.Button(name='Bring the paint back from Paint', width=240)
         self.rules_in = pn.widgets.TextAreaInput(name='Painting rules for this set (saved as PAINTING_RULES.md)',
                                                  height=110, sizing_mode='stretch_width',
                                                  placeholder='e.g. Paint every chromatophore, small ones too, as large as '
@@ -124,10 +217,33 @@ class TrainingTab:
         self.size_in = pn.widgets.Select(name='Crop size (px)', options=[256, 384, 512], value=512, width=120)
         self.per_in = pn.widgets.Select(name='Crops per frame', options=[1, 2, 3], value=1, width=130)
         self.crops_btn = pn.widgets.Button(name='Make crops', button_type='primary', width=130)
+        self.crop_frame = pn.widgets.Select(name='Frame (training set, frames with a mask)', options={}, width=440)
+        self.crop_undo = pn.widgets.Button(name='Undo last square', width=150)
+        self.crop_clear = pn.widgets.Button(name='Back to automatic', width=160)
+        self.crop_text = pn.pane.Markdown('', sizing_mode='stretch_width')
+        self.crops_view = pn.FlexBox(sizing_mode='stretch_width')
+        self._crop_img = hv.streams.Pipe(data=None)
+        self._crop_rects = hv.streams.Pipe(data=[])
+        crop_img = hv.DynamicMap(self._crop_rgb, streams=[self._crop_img])
+        crop_boxes = hv.DynamicMap(self._crop_boxes, streams=[self._crop_rects])
+        self._crop_tap = hv.streams.Tap(source=crop_img, x=None, y=None)
+        self._crop_tap.add_subscriber(self._crop_tapped)
+        self._crop_h = 0
+        self._crop_key = None                     # what the crop picture shows: it is sent again only when it changes
+        self._crop_img_key = None                 # the frame under the squares: sent again only for another frame
+        self.crop_plot = pn.pane.HoloViews(crop_img * crop_boxes)
         self.rf_on_in = pn.widgets.Select(name='Train on', options={'Crops (recommended)': 'crops', 'Full frames': 'full'},
                                           value='crops', width=190)
         self.rf_name = pn.widgets.TextInput(name='Model name', value='rf_v1', width=150)
         self.rf_btn = pn.widgets.Button(name='Train random forest', button_type='primary', width=190)
+        self.rf_mode = pn.widgets.RadioButtonGroup(name='How', options={'Quick (minutes)': 'quick',
+                                                                        'Search the best settings (hours)': 'search'},
+                                                   value='quick', button_type='primary', button_style='outline',
+                                                   width=420)
+        self.rf_trees = pn.widgets.IntInput(name='Trees', value=32, start=4, end=500, step=8, width=90)
+        self.rf_depth = pn.widgets.IntInput(name='Depth (0 = no limit)', value=32, start=0, end=100, step=4, width=140)
+        self.rf_mode.param.watch(lambda e: [setattr(w, 'visible', e.new == 'quick')
+                                            for w in (self.rf_trees, self.rf_depth)], 'value')
         # 6b
         self.start_in = pn.widgets.Select(name='Start from', options={}, width=420)
         self.epochs_in = pn.widgets.IntInput(name='Passes (-e)', value=50, start=1, step=10, width=110)
@@ -147,6 +263,31 @@ class TrainingTab:
         self.use_in = pn.widgets.Select(name='Model', options={}, width=420)
         self.use_btn = pn.widgets.Button(name='Use it in Run CHROMAS', button_type='success', width=200)
 
+        # pictures along the way
+        self.flow = pn.pane.Markdown('', sizing_mode='stretch_width')
+        self.video_text = pn.pane.Markdown('', sizing_mode='stretch_width')
+        self.preview_btn = pn.widgets.Button(name='Show these frames', width=160)
+        self.preview_view = pn.FlexBox(sizing_mode='stretch_width')
+        self._preview = {'items': None}
+        self.gallery = pn.FlexBox(sizing_mode='stretch_width')
+        self._remove_boxes = {}
+        self._remove_pending = None
+        self.remove_btn = pn.widgets.Button(name='Remove the ticked frames', button_type='danger', width=240)
+        self.frame_sel = pn.widgets.Select(name='Frame', options={}, width=380)
+        self.prev_btn = pn.widgets.Button(name='\u25c0', width=45)
+        self.next_btn = pn.widgets.Button(name='\u25b6', width=45)
+        self.frame_view = pn.Row(sizing_mode='stretch_width')
+
+        # training progress: one bar, text and Stop under the random forest's button, one under the network's
+        self._progress = {}
+        for kind in ('forest', 'network'):
+            bar = pn.indicators.Progress(name='Training', value=None, max=100, width=420, bar_color='primary',
+                                         visible=False)
+            stop = pn.widgets.Button(name='Stop training', button_type='danger', width=140, visible=False)
+            stop.on_click(self._stop_training)
+            self._progress[kind] = (bar, pn.pane.Markdown('', sizing_mode='stretch_width'), stop)
+        self.train_bar, self.train_text, self.train_stop = self._progress['forest']     # the one in use
+
         self.status = pn.pane.Alert('', alert_type='info', visible=False, sizing_mode='stretch_width')
         self.log_view = pn.widgets.TextAreaInput(name='Output (newest first)', value='', disabled=True, height=220,
                                                  sizing_mode='stretch_width')
@@ -154,7 +295,6 @@ class TrainingTab:
         self.ready_btn.on_click(lambda _: self._check_ready())
         self.new_btn.on_click(self._create_set)
         self.refresh_btn.on_click(lambda _: self.refresh())
-        self.stop_btn.on_click(lambda _: cb.request_stop())
         self.how_in.param.watch(self._how, 'value')
         self.frames_btn.on_click(lambda _: self._start('Export frames', self._frames))
         self.draft_btn.on_click(lambda _: self._start('Make drafts', self._drafts))
@@ -166,6 +306,21 @@ class TrainingTab:
         self.nn_btn.on_click(lambda _: self._start('Train the network', self._train_network))
         self.score_btn.on_click(lambda _: self._start('Score', self._score))
         self.use_btn.on_click(self._use)
+        self.video_in.param.watch(lambda *_: (self._show_video(), self._clear_preview()), 'value')
+        for w in (self.how_in, self.n_in, self.times_in, self.target, self.train_set, self.test_set):
+            w.param.watch(lambda *_: (self._show_video(), self._clear_preview()), 'value')
+        self.preview_btn.on_click(lambda _: self._start('Show the frames', self._preview_frames))
+        self.frame_sel.param.watch(lambda *_: self._show_frame(), 'value')
+        self.prev_btn.on_click(lambda _: self._step_frame(-1))
+        self.next_btn.on_click(lambda _: self._step_frame(1))
+        self.paint_btn.on_click(self._open_paint)
+        self.remove_btn.on_click(self._remove_frames)
+        self.crop_frame.param.watch(lambda *_: self._crop_show(), 'value')
+        for w in (self.size_in, self.per_in):
+            w.param.watch(lambda *_: self._crop_show(), 'value')
+        self.crop_undo.on_click(lambda _: self._crop_edit('undo'))
+        self.crop_clear.on_click(lambda _: self._crop_edit('clear'))
+        self.back_btn.on_click(lambda _: self._start('Bring the paint back from Paint', self._paint_back))
         for w in (self.target, self.train_set, self.test_set):
             w.param.watch(lambda *_: (self._show_set(), self._load_rules()), 'value')
         for w in (self.start_in, self.epochs_in, self.val_in, self.nn_name, self.train_set):
@@ -181,107 +336,130 @@ class TrainingTab:
         self.panel = self._layout()
 
     # ── layout ───────────────────────────────────────────────────────────────────
-    @staticmethod
-    def _step(title, *rows, note=None):
-        parts = [pn.pane.Markdown(f'#### {title}', margin=(12, 5, 0, 5))]
-        if note:
-            parts.append(pn.pane.Markdown(note, sizing_mode='stretch_width', margin=(0, 5, 0, 5)))
-        for r in rows:
-            parts.append(r if not isinstance(r, (list, tuple)) else
-                         pn.Row(*[w if not isinstance(w, tuple) else pn.Column(pn.Spacer(height=22), w[0]) for w in r]))
-        return pn.Column(*parts, sizing_mode='stretch_width')
-
     def _layout(self):
-        gimp = pn.Card(pn.pane.Markdown(
-            '1. Open the frame (`images\\<name>.png`).\n'
-            '2. *File > Open as Layers* and choose its draft, `painted\\<name>.png`. Without a draft: *Layer > New '
-            'Layer*, filled with *Transparency*.\n'
-            '3. On the paint layer use the **Pencil** (N), not the brush, so a pixel is painted or not; any colour (red is '
-            'easiest to see). To remove paint use the **Eraser** with *Hard edge* ticked.\n'
-            '4. Zoom to 200-400 % and work across the frame: paint every chromatophore completely, as large as its pigment '
-            'is in this frame, small ones too; erase paint from the electrode, debris, bubbles and shadows; where two '
-            'expanded chromatophores touch, paint both.\n'
-            '5. Hide the image layer (eye icon), then *File > Export As...* `painted\\<same name>.png`, over the draft.\n\n'
-            'Fiji / ImageJ works too: paint on a new image of the same size and save it as PNG under the same name. If '
-            'two people paint, have both paint the same two frames and score one against the other (step 7) to see how '
-            'consistent you are.', sizing_mode='stretch_width'),
-            title='How to paint in GIMP', collapsed=True, sizing_mode='stretch_width')
-        return pn.Column(
-            pn.pane.Markdown('### Train a segmentation model on your own frames'),
+        how_paint = pn.pane.Markdown(
+            '**Correcting in Microsoft Paint.** Choose the frame above and press **Open this frame in Paint**. Paint '
+            'opens the frame with the current paint (the draft, or your earlier corrections) as a **red checkerboard**, '
+            'so you can still see what is under it.\n'
+            '- **Remove paint** (the probe, smudges, debris, shadows): rub it out with the **Eraser**. Painting over '
+            'the checkerboard with any colour other than red also removes it.\n'
+            '- **Add a chromatophore the draft missed**: choose **red** in Paint\'s colours and fill it with the '
+            '**Pencil** or a **Brush**. Paint every chromatophore as large as its pigment is in this frame, small ones '
+            'too.\n'
+            '- Zoom in (Ctrl + mouse wheel). **Ctrl+Z** undoes a stroke.\n'
+            '- Save with **Ctrl+S** (same name, PNG). Do not save as JPEG: it changes the colours.\n\n'
+            'Then press **Bring the paint back from Paint**: the *Paint* picture above changes to what you painted '
+            '(solid red). Section 3 also brings it back before it makes the masks. Opening the frame again shows your '
+            'corrections as the checkerboard. Any editor that saves PNG works the same way: the file is '
+            '`edit\\<name>.png` in the set\'s folder.', sizing_mode='stretch_width')
+        rules = pn.Card(self.rules_in, pn.Row(self.rules_btn, self.open_btn), title='Painting rules for this set',
+                        collapsed=True, sizing_mode='stretch_width')
+        network = pn.Card(
             pn.pane.Markdown(
-                'Segmentation decides, for every pixel, whether it is chromatophore or background. **Lookup** does it by '
-                'colour alone. A **random forest** and the **neural network** learn it from frames you paint by hand, so '
-                'they can also use shape and texture: a dark chromatophore against the electrode, debris or a shadow. '
-                '**Train only if lookup falls short**: live animals, uneven or changing light, chromatophores of several '
-                'colours, or a lot of debris. Step 7 tells you whether it was worth it. Both kinds learn from the same '
-                'painted frames, so steps 1 to 5 are shared. Guide: `docs/TRAINING_THE_NETWORK.md`.',
-                sizing_mode='stretch_width'),
-            self._step('0. Before you start', [self.ready_pane, (self.ready_btn,)],
-                       note='Painting 20 to 30 frames takes about a day (less when you correct drafts). A random forest '
-                            'trains on this computer in minutes. The network trains in about an hour on an NVIDIA GPU and '
-                            'much longer on a CPU; no CPU run has been timed on this laptop.'),
-            self._step('1. Training and test sets',
-                       [self.train_set, self.test_set, self.new_set, (self.new_btn,), (self.refresh_btn,),
-                        (self.stop_btn,)], self.progress,
-                       note='Keep about 80 % of the frames for training and 20 % for testing, the test frames preferably '
-                            'from other videos. The test frames are never trained on: step 7 scores against them. Steps 2 '
-                            'to 5 work on the set chosen here:'),
-            pn.Row(self.target),
-            self._step('2. Export frames', [self.video_in, self.how_in, self.n_in, self.times_in, (self.frames_btn,)],
-                       note='Choose frames that cover what the model will meet: several animals and videos, chromatophores '
-                            'relaxed and expanded, the electrode, debris, blur, bright and dark light, at the same '
-                            'magnification as the videos you will analyse. Frames go to `images\\` and must be at least '
-                            '512 px on each side.'),
-            self._step('3. Drafts (optional, recommended)', [self.lookup_in, (self.draft_btn,)],
-                       note='A lookup table\'s guess for every frame without a paint layer yet, as a red layer in '
-                            '`painted\\`. Correcting a draft is much faster than painting from nothing. The colour '
-                            'picker in the Datasets tab saves a table for each video it runs.'),
-            self._step('4. Paint (in GIMP or Fiji)', [(self.open_btn,)], gimp, self.rules_in, [(self.rules_btn,)],
-                       note='The one step the dashboard cannot do. The model learns exactly what you paint, so decide once '
-                            'what counts (partly hidden or out-of-focus chromatophores), write it below and apply it '
-                            'everywhere. An uncorrected draft only teaches the model to copy lookup. Step 1 counts the '
-                            'drafts edited since they were made.'),
-            self._step('5. Masks and check', [(self.masks_btn,)],
-                       note='Turns each paint layer into the mask CHROMAS trains on (`masks\\`, 0 = background, 1 = '
-                            'chromatophore: they look black in a viewer) and checks every pair. It ends with *Ready for '
-                            'chromas train*. Do it for the training set and the test set.'),
-            pn.layout.Divider(),
-            self._step('6a. Random forest (no GPU needed)',
-                       [self.size_in, self.per_in, (self.crops_btn,)],
-                       [self.rf_on_in, self.rf_name, (self.rf_btn,)],
-                       note='A forest uses every pixel of every training image, so it trains on small crops of the most '
-                            'chromatophore-rich parts (`<set>_crops`). Training runs 432 fits: more than ten minutes on a '
-                            'small machine. Ignore the "validation balanced accuracy" it prints: it is measured on the '
-                            'training frames.'),
-            self._step('6b. Neural network (fine-tune the supplied one)',
-                       [self.start_in], [self.epochs_in, self.val_in, self.nn_name, (self.nn_btn,)], self.nn_cmd,
-                       [self.run_sel], self.run_view,
-                       note='Starts from the network that comes with CHROMAS (trained on cuttlefish) and trains it further '
-                            'on the training set: `chromas train -m fcn_resnet50 -c 2`. CHROMAS cuts each frame into '
-                            '512 x 512 windows, keeps 10 % of them for its own validation and saves the passes with the '
-                            'lowest validation loss. The first run downloads the ImageNet starting weights (about 135 MB). '
-                            'Keep this page open while it runs; **Stop** ends it, and a stopped run saves no network. '
-                            '**Passes**: how many times it goes over the training windows (CHROMAS default 100; fewer is '
-                            'safer with few frames). **Validate every**: how often it checks itself. After the run, '
-                            '`metrics_plot.png` should show the validation scores improving and then levelling off; if '
-                            'training keeps improving while validation gets worse, it is memorising the frames: use fewer '
-                            'passes or more frames.'),
-            pn.layout.Divider(),
-            self._step('7. Score on the test set', [self.score_lookup, self.score_forests, self.score_nets],
-                       [(self.score_btn,)], self.score_view,
-                       note='Segments every frame of the test set with each method and compares it with your painted '
-                            'mask. **Dice** and **IoU**: overlap with your mask, 1 = identical. **Precision**: how much of '
-                            'what it marks really is chromatophore (low = it marks debris or the electrode). **Recall**: '
-                            'how much of the real pigment it finds (low = it misses or shrinks chromatophores). **Found**: '
-                            'chromatophores of your mask it touches. **Extra**: regions it marks that are not '
-                            'chromatophores. Use a trained model only if it has a clearly higher Dice than lookup, fewer '
-                            'extra regions and finds at least as many chromatophores; otherwise keep lookup, which is '
-                            'faster and needs no GPU.'),
-            self._step('8. Use the model', [self.use_in, (self.use_btn,)],
-                       note='Chooses *neuralnet* or *randomforest* in the Run CHROMAS form of the **Datasets** tab and puts '
-                            'the model in its *Model file* box; then run CHROMAS on a video as usual. Check the overlay '
-                            'video of the first run. A forest model is a Python pickle: open only files you made.'),
-            self.status, self.log_view, sizing_mode='stretch_width')
+                'Starts from the network that comes with CHROMAS (trained on cuttlefish) and trains it further on your '
+                'frames: `chromas train -m fcn_resnet50 -c 2`. Practical on an NVIDIA GPU (about an hour); on a CPU it '
+                'takes much longer. **Passes**: how many times it goes over the frames (fewer is safer with few '
+                'frames). **Validate every**: how often it checks itself. Afterwards `metrics_plot.png`, shown below, '
+                'should show the validation scores improving and then levelling off; if training keeps improving while '
+                'validation gets worse, it is memorising: use fewer passes or more frames. Keep this page open while it '
+                'runs; **Stop** ends it and a stopped run saves no network.', sizing_mode='stretch_width'),
+            pn.Row(self.start_in), pn.Row(self.epochs_in, self.val_in, self.nn_name,
+                                          pn.Column(pn.Spacer(height=22), self.nn_btn)),
+            pn.Row(self._progress['network'][0], self._progress['network'][2]), self._progress['network'][1],
+            self.nn_cmd, pn.Row(self.run_sel), self.run_view,
+            title='Neural network (fine-tune the one supplied with CHROMAS)', collapsed=True,
+            sizing_mode='stretch_width')
+        b = lambda w: pn.Column(pn.Spacer(height=22), w)
+        sections = pn.Accordion(
+            ('1. Get frames from a video', pn.Column(
+                pn.pane.Markdown(
+                    'Pick a video and which moments to use. **Show these frames** shows them first; **Save these '
+                    'frames** saves them as pictures in the set. Choose moments that cover what the model will meet: '
+                    'relaxed and expanded chromatophores, the electrode, debris, blur, bright and dark light; frames '
+                    'from several videos and animals are best.', sizing_mode='stretch_width'),
+                pn.Row(self.video_in, self.how_in, self.n_in, self.times_in, b(self.preview_btn), b(self.frames_btn)),
+                self.video_text, self.preview_view,
+                pn.pane.Markdown('**Frames in this set** (press *Look* to see one below, in section 2; tick *remove* '
+                                 'and press **Remove the ticked frames** to delete frames you do not need)'),
+                self.gallery, pn.Row(self.remove_btn), sizing_mode='stretch_width')),
+            ('2. Paint the chromatophores', pn.Column(
+                pn.pane.Markdown(
+                    'The model learns exactly what you paint. **Drafts** (optional, saves most of the work): a lookup '
+                    'table\'s guess for every frame that has no paint yet, which you then correct. The colour picker in '
+                    'the Datasets tab saves a table for each video it runs.', sizing_mode='stretch_width'),
+                pn.Row(self.lookup_in, b(self.draft_btn)),
+                pn.Row(self.prev_btn, self.frame_sel, self.next_btn, align='end'),
+                self.frame_view,
+                pn.Row(self.paint_btn, self.back_btn),
+                how_paint, rules, sizing_mode='stretch_width')),
+            ('3. Make the masks', pn.Column(
+                pn.pane.Markdown(
+                    'Turns the paint into the masks CHROMAS learns from, in `masks\\`: 0 = background, 1 = '
+                    'chromatophore, and checks them. A mask file looks black in a picture viewer because 1 is almost '
+                    'black; the *Mask* picture in section 2 shows it in white. Do it for the training set and the test '
+                    'set.', sizing_mode='stretch_width'),
+                pn.Row(self.masks_btn), sizing_mode='stretch_width')),
+            ('4. Train', pn.Column(
+                pn.pane.Markdown(
+                    '**Random forest** (no GPU needed, minutes to half an hour). It looks at every pixel of every '
+                    'picture, so first **Make crops**: small squares of the richest parts of each frame. Then **Train '
+                    'random forest**; it saves the model in the CHROMAS folder, `training_runs\\<model name>\\`. Ignore '
+                    'the "validation balanced accuracy" it prints: section 5 gives the honest score.',
+                    sizing_mode='stretch_width'),
+                pn.Row(self.size_in, self.per_in, b(self.crops_btn)),
+                pn.pane.Markdown(
+                    '**Which squares are cropped.** Choose a frame: the squares that **Make crops** will cut are drawn '
+                    'on it, **orange** = chosen automatically (where your mask has the most chromatophores, *Crops per '
+                    'frame* of them), **green** = chosen by you. **Click on the frame** to put a square there instead '
+                    '(centred where you click; each click adds one). **Undo last square** and **Back to automatic** '
+                    'change your choice. Your mask is shown in red. Then press **Make crops**.',
+                    sizing_mode='stretch_width'),
+                pn.Row(self.crop_frame, b(self.crop_undo), b(self.crop_clear)), self.crop_text, self.crop_plot,
+                pn.pane.Markdown('**The crops made** (what the random forest trains on; your mask in red)'),
+                self.crops_view,
+                pn.Row(self.rf_on_in, self.rf_name, b(self.rf_mode), self.rf_trees, self.rf_depth, b(self.rf_btn)),
+                pn.Row(self._progress['forest'][0], self._progress['forest'][2]), self._progress['forest'][1],
+                pn.pane.Markdown(
+                    '**Quick** (recommended): one forest of **Trees** trees, at most **Depth** deep; 32 and 32 are the '
+                    'settings CHROMAS uses when it does not search. Minutes to train, and segmenting a video is several '
+                    'times faster than with the forest the search picks. **Search the best settings**: `chromas train '
+                    '-m rf`, which tries 144 settings 3 times each (432 fits) and usually keeps 200 deep trees: hours '
+                    'to train (about 4 h 20 min for 5 crops here) and 10-20 s per frame to segment. With few frames, '
+                    'more frames help far more than the search. Both make the same kind of model file. Painted specks '
+                    'and holes under 4 pixels are left out of the training masks (in Quick, and in the crops), so the '
+                    'smallest scale the forest looks at is not zero.', sizing_mode='stretch_width'),
+                network, sizing_mode='stretch_width')),
+            ('5. Score on the test set and use the model', pn.Column(
+                pn.pane.Markdown(
+                    'Compares each method with your painting on test frames it never trained on. **Dice** and **IoU**: '
+                    'overlap with your mask, 1 = identical. **Precision** low = it marks debris or the electrode. '
+                    '**Recall** low = it misses or shrinks chromatophores. **Found**: your chromatophores it touches. '
+                    '**Extra**: regions it marks that are not chromatophores. Use a trained model only if it clearly '
+                    'beats lookup; otherwise keep lookup, which is faster.', sizing_mode='stretch_width'),
+                pn.Row(self.score_lookup, self.score_forests, self.score_nets), pn.Row(self.score_btn),
+                self.score_view,
+                pn.pane.Markdown('**Use it**: puts the model in the Run CHROMAS form of the Datasets tab (method and '
+                                 'model file); then run CHROMAS on a video as usual. A forest model is a Python '
+                                 'pickle: open only files you made.', sizing_mode='stretch_width'),
+                pn.Row(self.use_in, b(self.use_btn)), sizing_mode='stretch_width')),
+            ('Setup: this computer and the sets', pn.Column(
+                pn.pane.Markdown('**This computer**'), pn.Row(self.ready_pane, b(self.ready_btn)),
+                pn.pane.Markdown(
+                    '**Sets.** Keep about 80 % of the frames for training and 20 % for testing, the test frames '
+                    'preferably from other videos: section 5 scores against them and they are never trained on. A new '
+                    'set is a folder `training\\<group>\\<name>`.', sizing_mode='stretch_width'),
+                pn.Row(self.train_set, self.test_set, self.new_set, b(self.new_btn)), sizing_mode='stretch_width')),
+            active=[0, 1], sizing_mode='stretch_width')
+        return pn.Column(
+            pn.pane.Markdown('### Teach CHROMAS your squid skin'),
+            pn.pane.Markdown(
+                '**Lookup** finds chromatophores by colour alone. A **random forest** or the **neural network** learns '
+                'it from frames you paint, so it can also use shape and surroundings (glare, blur, debris). Train only '
+                'if lookup falls short; section 5 tells you whether it was worth it. Guide: '
+                '`docs/TRAINING_THE_NETWORK.md`.', sizing_mode='stretch_width'),
+            self.flow,
+            pn.Row(pn.pane.Markdown('**Working on:**', margin=(12, 5)), self.target, self.refresh_btn),
+            self.progress, sections, self.status, self.log_view, sizing_mode='stretch_width')
 
     # ── lists and views ──────────────────────────────────────────────────────────
     def _dir(self, which=None):
@@ -295,7 +473,8 @@ class TrainingTab:
             keep = w.value
             w.options = sets
             w.value = keep if keep in sets else w.value
-        vids = rtv.find_videos(st)
+        vids = data_videos(st)
+        self.video_in.name = f'Video (from {st["data_dir"]})'
         keep = self.video_in.value
         self.video_in.options = vids
         self.video_in.value = rtv._pick(vids, keep)
@@ -325,6 +504,8 @@ class TrainingTab:
         self.run_sel.value = keep if keep in runs.values() else ''
         self._show_set()
         self._show_command()
+        self._show_video()
+        self._render_preview()
 
     def _show_set(self):
         rows = []
@@ -338,6 +519,321 @@ class TrainingTab:
         warn = '\n\n**The training set and the test set are the same folder**: scores on it would only show memorising.' \
             if same else ''
         self.progress.object = '\n'.join(rows) + warn
+        self._show_flow()
+        self._show_frames()
+        self._crop_frames()
+        self._show_crops()
+
+    # ── pictures ─────────────────────────────────────────────────────────────────
+    def _show_flow(self):
+        st = cb.settings()
+        d = self._dir()
+        try:
+            rel = d.relative_to(cb.BASE_DIR)
+        except ValueError:
+            rel = d
+        self.flow.object = (
+            '**How it fits together.** The video is only read, never copied or changed. Everything you make goes in '
+            f'the set\'s folder in this project, `{d}`; only the trained model goes in the CHROMAS folder.\n\n'
+            f'`{st["data_dir"]}\\<video>` &rarr; **1** frames in `{rel}\\images\\` &rarr; **2** paint in '
+            f'`painted\\` (the pictures for Paint in `edit\\`) &rarr; **3** masks in `masks\\` &rarr; **4** model in '
+            f'`{cb.training_runs_dir(st)}\\<model name>\\` &rarr; **5** score, then use it in Run CHROMAS')
+
+    def _set_name(self):
+        return (self.train_set.value if self.target.value == 'Training set' else self.test_set.value).replace('/', '\\')
+
+    def _images(self):
+        return sorted(p.name for p in (self._dir() / 'images').glob('*.png'))
+
+    def _show_frames(self):
+        names = self._images()
+        keep = self.frame_sel.value
+        d = self._dir()
+        opts = {}
+        for n in names:
+            marks = [m for m, ok in (('painted', (d / 'painted' / n).exists()), ('mask', (d / 'masks' / n).exists()))
+                     if ok]
+            opts[f'{n}' + (f'  ({", ".join(marks)})' if marks else '  (not painted)')] = n
+        self.frame_sel.options = opts
+        self.frame_sel.value = keep if keep in names else (names[0] if names else None)
+        cards = []
+        ticked = {n for n, box in self._remove_boxes.items() if box.value and n in names}   # kept across refreshes
+        if self._remove_pending and not set(self._remove_pending) <= set(names):
+            self._remove_pending = None
+        self.remove_btn.name = (f'Press again to delete {len(self._remove_pending)} frame(s)' if self._remove_pending
+                                else 'Remove the ticked frames')
+        self._remove_boxes = {}
+        for n in names[:GALLERY_MAX]:
+            p = d / 'painted' / n
+            data = picture(d / 'images' / n, 'paint' if p.exists() else 'frame', 220, p)
+            state = ('mask \u2713' if (d / 'masks' / n).exists() else
+                     'painted, no mask yet' if p.exists() else 'not painted yet')
+            look = pn.widgets.Button(name='Look', width=60, margin=(0, 5))
+            look.on_click(lambda _, n=n: setattr(self.frame_sel, 'value', n))
+            box = pn.widgets.Checkbox(name='remove', value=n in ticked, margin=(0, 5))
+            self._remove_boxes[n] = box
+            cards.append(pn.Column(pn.pane.JPG(data, width=220) if data else pn.Spacer(height=10),
+                                   pn.Row(pn.pane.Markdown(f'**{frame_label(n)}** - {state}', width=150,
+                                                           margin=(0, 5)), look), box, width=230))
+        if not names:
+            cards = [pn.pane.Markdown('*No frames yet: pick a video above and press Save these frames.*')]
+        elif len(names) > GALLERY_MAX:
+            cards.append(pn.pane.Markdown(f'*... and {len(names) - GALLERY_MAX} more (choose them in section 2)*'))
+        self.gallery.objects = cards
+        self._show_frame()
+
+    def _remove_frames(self, _):
+        """Delete the ticked frames from the set: the frame and its paint, mask and Paint picture.  The first press
+        asks for a second one."""
+        ticked = sorted(n for n, box in self._remove_boxes.items() if box.value)
+        if not ticked:
+            self._say('Tick *remove* under the frames you do not need first.')
+            return
+        if self._remove_pending != ticked:
+            self._remove_pending = ticked
+            self.remove_btn.name = f'Press again to delete {len(ticked)} frame(s)'
+            self._say(f'This deletes {len(ticked)} frame(s) from {self._set_name()} for good: '
+                      + ', '.join(frame_label(n) for n in ticked)
+                      + ', with their paint, mask and Paint picture. The video is not touched. Press the button again '
+                        'to delete them, or untick to cancel.')
+            return
+        d = self._dir()
+        gone = 0
+        self._remove_pending = None
+        for box in self._remove_boxes.values():
+            box.value = False
+        for n in ticked:
+            for sub in ('images', 'painted', 'masks', pe.FOLDER):
+                f = d / sub / n
+                if f.exists():
+                    f.unlink()
+                    gone += 1
+        for f in (d / 'painted' / DRAFT_TIMES, d / pe.FOLDER / pe.MADE):   # forget their draft and Paint times
+            try:
+                times = json.loads(f.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            f.write_text(json.dumps({k: v for k, v in times.items() if k not in ticked}, indent=1), encoding='utf-8')
+        self.refresh()
+        self._say(f'Deleted {len(ticked)} frame(s) ({gone} files) from {self._set_name()}. Make the masks again '
+                  '(section 3) before training.')
+
+    # ── crops ─────────────────────────────────────────────────────────────────────
+    def _crop_choice(self):
+        try:
+            return json.loads((TRAIN_ROOT / self.train_set.value / CROPS_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+
+    def _crop_save(self, choice):
+        f = TRAIN_ROOT / self.train_set.value / CROPS_FILE
+        f.write_text(json.dumps({k: v for k, v in choice.items() if v}, indent=1), encoding='utf-8')
+
+    @staticmethod
+    def _crop_rgb(data):
+        if data is None:
+            return hv.RGB(np.full((10, 10, 3), 235, np.uint8), bounds=(0, 0, 10, 10)).opts(
+                width=900, height=60, xaxis=None, yaxis=None, toolbar=None, default_tools=[])
+        arr, w, h = data
+        return hv.RGB(arr, bounds=(0, 0, w, h)).opts(width=900, height=int(900 * h / w), xaxis=None, yaxis=None,
+                                                      tools=['tap'], toolbar=None, default_tools=[])
+
+    @staticmethod
+    def _crop_boxes(data):
+        colour = hv.dim('kind').categorize({'by hand': 'lime', 'automatic': 'orange'}, default='orange')
+        return hv.Rectangles(data or [], vdims=['kind']).opts(fill_color=colour, fill_alpha=0.15, line_color=colour,
+                                                              line_width=3)
+
+    def _crop_frames(self):
+        d = TRAIN_ROOT / self.train_set.value
+        names = sorted(p.name for p in (d / 'masks').glob('*.png') if (d / 'images' / p.name).exists())
+        keep = self.crop_frame.value
+        self.crop_frame.options = {f'{frame_label(n)}  ({n})': n for n in names}
+        self.crop_frame.value = keep if keep in names else (names[0] if names else None)
+        self._crop_show()
+
+    def _crop_show(self):
+        n = self.crop_frame.value
+        d = TRAIN_ROOT / self.train_set.value
+        if not n:
+            if self._crop_key is not None:
+                self._crop_key = self._crop_img_key = None
+                self._crop_img.send(None)
+                self._crop_rects.send([])
+            self.crop_text.object = '*No frame with a mask in the training set yet: make the masks (section 3).*'
+            return
+        size = int(self.size_in.value)
+        hand = self._crop_choice().get(n) or []
+        try:
+            key = (str(d / n), (d / 'images' / n).stat().st_mtime, (d / 'masks' / n).stat().st_mtime, size,
+                   int(self.per_in.value), json.dumps(hand))
+        except OSError:
+            return
+        if key == self._crop_key:
+            return                                # nothing changed: leave the picture as it is
+        img = cv2.imread(str(d / 'images' / n))
+        m = cv2.imread(str(d / 'masks' / n), cv2.IMREAD_UNCHANGED)
+        if img is None or m is None:
+            return
+        self._crop_key = key
+        m = m if m.ndim == 2 else m[..., 2]
+        h, w = m.shape
+        self._crop_h = h
+        spots = [ct.placed_crop(m, c, size) for c in hand] if hand else ct.auto_crops(m, size, int(self.per_in.value))
+        kind = 'by hand' if hand else 'automatic'
+        view = img.copy()
+        on = m == 1
+        view[on] = (view[on] * 0.4 + np.array([0, 0, 255]) * 0.6).astype(np.uint8)
+        small = cv2.resize(view, (900, int(900 * h / w)), interpolation=cv2.INTER_AREA)
+        if key[:3] != self._crop_img_key:         # another frame (or the frame or mask changed)
+            self._crop_img_key = key[:3]
+            self._crop_img.send((cv2.cvtColor(small, cv2.COLOR_BGR2RGB), w, h))
+        self._crop_rects.send([(x, h - y - size, x + size, h - y, kind) for x, y, _ in spots])
+        what = ', '.join(f'x {x}, y {y}: {c} chromatophores' for x, y, c in spots) or 'none (the frame is too small)'
+        self.crop_text.object = (f'**{frame_label(n)}**: {len(spots)} square(s) of {size} px, '
+                                 f'{"chosen by you (green)" if hand else "chosen automatically (orange)"}: {what}.')
+
+    def _crop_tapped(self, x=None, y=None):
+        n = self.crop_frame.value
+        if x is None or y is None or not n or not self._crop_h:
+            return
+        choice = self._crop_choice()
+        choice.setdefault(n, []).append([round(x), round(self._crop_h - y)])
+        self._crop_save(choice)
+        self._crop_show()
+
+    def _crop_edit(self, how):
+        n = self.crop_frame.value
+        choice = self._crop_choice()
+        if n and choice.get(n):
+            if how == 'undo':
+                choice[n].pop()
+            else:
+                choice.pop(n)
+            self._crop_save(choice)
+        self._crop_show()
+
+    def _show_crops(self):
+        d = TRAIN_ROOT / (self.train_set.value + '_crops')
+        names = sorted(p.name for p in (d / 'images').glob('*.png'))
+        cards = []
+        for n in names[:GALLERY_MAX]:
+            data = picture(d / 'images' / n, 'paint', 200, d / 'masks' / n)
+            label = frame_label(re.sub(r'_c\d+(?=\.png$)', '', n)) + (f', square {int(n[-5]) + 1}'
+                                                                      if re.search(r'_c\d\.png$', n) else '')
+            cards.append(_pic(data, label, 200))
+        self.crops_view.objects = cards or [pn.pane.Markdown('*No crops yet: press Make crops.*')]
+
+    def _show_frame(self):
+        n = self.frame_sel.value
+        d = self._dir()
+        if not n or not (d / 'images' / n).exists():
+            self.frame_view.objects = [pn.pane.Markdown('*No frame chosen.*')]
+            return
+        p, m = d / 'painted' / n, d / 'masks' / n
+        w = 430
+        self.frame_view.objects = [
+            _pic(picture(d / 'images' / n, 'frame', w), f'**Frame** `images\\{n}`', w),
+            _pic(picture(d / 'images' / n, 'paint', w, p) if p.exists() else None,
+                 f'**Paint** (red) `painted\\{n}`' if p.exists() else
+                 'No paint yet: make drafts above, or paint it in Paint', w),
+            _pic(picture(m, 'mask', w) if m.exists() else None,
+                 f'**Mask** `masks\\{n}`: white = chromatophore (1), black = background (0)' if m.exists() else
+                 'No mask yet: section 3 makes it from the paint', w)]
+
+    def _step_frame(self, k):
+        names = self._images()
+        if not names:
+            return
+        i = names.index(self.frame_sel.value) if self.frame_sel.value in names else 0
+        self.frame_sel.value = names[(i + k) % len(names)]
+
+    def _show_video(self):
+        v = self.video_in.value
+        info = video_info(v) if v else None
+        if not info:
+            self.video_text.object = ('*No video found. Put the videos in the CHROMAS data folder, '
+                                      f'`{cb.settings()["data_dir"]}`, then press Refresh lists.*')
+            return
+        times = self._times(quiet=True)
+        idx = ct.frame_indices(info['fps'], info['frames'], int(self.n_in.value), times)
+        dur = info['frames'] / info['fps']
+        stem = Path(v).stem
+        ex = idx[0] if idx else 0
+        which = (f'{len(idx)} frames at ' + ', '.join(f'{i / info["fps"]:.2f} s' for i in idx[:12])
+                 + (' ...' if len(idx) > 12 else '')) if idx else 'no frames (enter the seconds)'
+        self.video_text.object = (
+            f'**Video:** `{v}`: {info["w"]} x {info["h"]}, {info["fps"]:.3g} frames/s, {dur:.1f} s '
+            f'({info["frames"]} frames). **This choice gives** {which}. Each is saved as a picture, for example frame '
+            f'{ex} as `training\\{self._set_name()}\\images\\{stem}_f{ex:05d}.png`.'
+            + ('' if min(info['w'], info['h']) >= ct.MIN_SIDE else
+               f' **Too small:** CHROMAS needs at least {ct.MIN_SIDE} px on each side.'))
+
+    def _times(self, quiet=False):
+        if self.how_in.value != 'At these seconds':
+            return None
+        try:
+            return [float(t) for t in self.times_in.value.replace(',', ' ').split()] or ([] if quiet else None)
+        except ValueError:
+            if quiet:
+                return []
+            raise RuntimeError('the seconds must be numbers, like 0 3 4.5 10.') from None
+
+    def _clear_preview(self):
+        self._preview['items'] = None
+        self.preview_view.objects = []
+
+    def _preview_frames(self):
+        v = self.video_in.value
+        info = video_info(v) if v else None
+        if not info:
+            raise RuntimeError('choose a video first.')
+        times = self._times()
+        if self.how_in.value == 'At these seconds' and not times:
+            raise RuntimeError('enter the seconds of the frames, like 0 3 4.5 10.')
+        idx = ct.frame_indices(info['fps'], info['frames'], int(self.n_in.value), times)
+        cap = cv2.VideoCapture(str(v))
+        items = []
+        try:
+            for i in idx:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+                ok, frame = cap.read()
+                if ok:
+                    items.append((_jpg(frame, 260), f'frame {i}, {i / info["fps"]:.2f} s'))
+                    print(f'frame {i} ({i / info["fps"]:.2f} s)')
+        finally:
+            cap.release()
+        self._preview['items'] = items
+        return (f'These {len(items)} frames would be saved. Press Save these frames to keep them, or change the '
+                'choice and look again.')
+
+    def _render_preview(self):
+        items = self._preview.get('items')
+        if items is None:
+            return
+        self.preview_view.objects = [pn.pane.Markdown('**Preview: what Save these frames will keep**',
+                                                      sizing_mode='stretch_width')] + \
+            [_pic(data, cap, 260) for data, cap in items]
+        self._preview['items'] = None
+
+    # ── Microsoft Paint ──────────────────────────────────────────────────────────
+    def _open_paint(self, _):
+        n = self.frame_sel.value
+        if not n:
+            self._say('Failed: no frame chosen: save some frames in section 1 first.')
+            return
+        try:
+            pic = pe.open_in_paint(self._dir(), n)
+        except Exception as exc:
+            self._say(f'Failed: {exc}')
+            return
+        self._say(f'Opening {pic.name} in Paint. Erase paint that is not a chromatophore, add missed ones in red, save '
+                  'with Ctrl+S, then press Bring the paint back from Paint.')
+
+    def _paint_back(self):
+        done = pe.paint_back(self._dir(), self._log)
+        return (f'Done: paint of {len(done)} frame(s) brought back from Paint.' if done else
+                'Nothing new from Paint: save the picture in Paint (Ctrl+S) first.')
 
     def _load_rules(self):
         try:
@@ -377,15 +873,90 @@ class TrainingTab:
             self.job['status'] = text
         self._poll()
 
+    # forest: the lines CHROMAS prints, in order, and what each step is
+    FOREST_STEPS = (('Training Random Forest', 'starting'),
+                    ('Estimated object radii', 'measuring how big the chromatophores are in your masks'),
+                    ('Combined training features shape', 'describing every pixel (24 numbers each)'),
+                    ('Removing duplicate', 'removing duplicate pixels'),
+                    ('Performing grid search', 'trying 144 forest settings, 3 times each (432 fits): the long part'),
+                    ('Best parameters', 'keeping the best forest and saving it'))
+
+    QUICK_STEPS = (('Training Random Forest', 'starting'),
+                   ('Estimated object radii', 'measuring how big the chromatophores are in your masks'),
+                   ('Combined training features shape', 'describing every pixel (24 numbers each)'),
+                   ('Removing duplicate', 'removing duplicate pixels'),
+                   ('Fitting the forest', 'training one forest: the long part (minutes)'),
+                   ('Model wrapper saved', 'saving the model'))
+
+    def _use_progress(self, name):
+        """Point train_bar, train_text and train_stop at the progress row under the button of this job."""
+        kind = 'network' if name == 'Train the network' else 'forest'
+        for k, (bar, _, stop) in self._progress.items():
+            if k != kind:
+                bar.visible = stop.visible = False
+        self.train_bar, self.train_text, self.train_stop = self._progress[kind]
+
+    def _show_training(self, running, lines):
+        name = self.job.get('name', '')
+        self._use_progress(name)
+        training = running and name in ('Train random forest', 'Train the network')
+        self.train_bar.visible = self.train_stop.visible = training
+        if not training:
+            self.train_stop.disabled = False
+            if name in ('Train random forest', 'Train the network') and self.job.get('status'):
+                self.train_text.object = f'**Last run:** {self.job["status"]}'
+            return
+        if self.train_stop.disabled:                       # Stop pressed: wait for the run to end
+            self.train_text.object = '**Stopping ...** the training is being ended; a stopped run saves no model.'
+            return
+        secs = int(time.time() - self.job.get('started', time.time()))
+        elapsed = f'{secs // 3600}:{secs // 60 % 60:02d}:{secs % 60:02d}'
+        if name == 'Train random forest':
+            steps = self.QUICK_STEPS if self.job.get('rf_quick') else self.FOREST_STEPS
+            step = 0
+            for i, (key, _) in enumerate(steps):
+                if any(key in line for line in lines):
+                    step = i
+            self.train_bar.value = None                    # CHROMAS does not report its progress inside a step
+            self.train_text.object = (f'**Training the random forest** ({"quick" if self.job.get("rf_quick") else "searching the best settings"}) - '
+                                      f'{elapsed} elapsed - step {step + 1} of {len(steps)}: {steps[step][1]}. '
+                                      + ('A few minutes' if self.job.get('rf_quick') else 'Hours') +
+                                      '; the bar moves while it works.')
+        else:
+            done = total = None
+            for line in reversed(lines):
+                m = re.search(r'Epoch (\d+)/(\d+)', line)
+                if m:
+                    done, total = int(m.group(1)), int(m.group(2))
+                    break
+            if done:
+                self.train_bar.value = int(100 * done / total)
+                left = secs / done * (total - done)
+                self.train_text.object = (f'**Training the network** - pass {done} of {total} - {elapsed} elapsed, '
+                                          + (f'about {int(left // 60)} min left' if left >= 60 else
+                                             'less than a minute left'))
+            else:
+                self.train_bar.value = None
+                self.train_text.object = (f'**Training the network** - {elapsed} elapsed - preparing (the bar shows the '
+                                          'passes once the first check is done)')
+
+    def _stop_training(self, _):
+        self._use_progress(self.job.get('name', ''))
+        cb.request_stop()
+        self.train_stop.disabled = True
+        self.train_text.object = '**Stopping ...** the training is being ended; a stopped run saves no model.'
+
     def _poll(self):
         with self.lock:
             lines, msg, running = list(self.job['log'][-80:]), self.job['status'], self.job['running']
+            all_lines = list(self.job['log'])
+        self._show_training(running, all_lines)
         self.log_view.value = '\n'.join(reversed(lines))
         self.status.visible = bool(msg)
         self.status.object = msg
         self.status.alert_type = 'info' if running else ('danger' if msg.startswith('Failed') else 'success')
         busy = (self.frames_btn, self.draft_btn, self.masks_btn, self.crops_btn, self.rf_btn, self.nn_btn,
-                self.score_btn)
+                self.score_btn, self.preview_btn, self.back_btn)
         for b in busy:
             b.disabled = running or bool(self.problems and b in (self.rf_btn, self.nn_btn, self.score_btn))
         if not running:
@@ -395,7 +966,7 @@ class TrainingTab:
         if self.job['running']:
             return
         with self.lock:
-            self.job.update(running=True, log=[], status=f'Running: {name} ...', started=time.time())
+            self.job.update(running=True, log=[], status=f'Running: {name} ...', started=time.time(), name=name)
         cb.clear_stop()
         self._poll()
         self.poller()
@@ -444,10 +1015,10 @@ class TrainingTab:
                          + ('applied' if info.get('patched') else 'not applied: run `gillylab_chromas\\.venv\\Scripts\\'
                             'python gillylab_chromas\\extras\\apply_patches.py` once'))
         lines.append(f'- {ok if info.get("weights") else no} supplied network '
-                     + ('found' if info.get('weights') else 'not found (only needed to fine-tune it, step 6b)'))
+                     + ('found' if info.get('weights') else 'not found (only needed to fine-tune it: the network in section 4)'))
         if info.get('torch'):
             gpu, torch_v = info.get('gpu'), info['torch']
-            slow = ('the network trains on the CPU, which is slow (for real runs use the command under 6b on a GPU '
+            slow = ('the network trains on the CPU, which is slow (for real runs use the command under the network in section 4 on a GPU '
                     'machine); the random forest is not affected')
             if gpu:
                 lines.append(f'- {ok} NVIDIA GPU: {gpu} (PyTorch {torch_v}, CUDA {info.get("cuda")})')
@@ -482,18 +1053,13 @@ class TrainingTab:
 
     def _frames(self):
         if not self.video_in.value:
-            raise RuntimeError('No video found. Put videos in the CHROMAS data folder, videos/ or examples/.')
-        times = None
-        if self.how_in.value == 'At these seconds':
-            try:
-                times = [float(t) for t in self.times_in.value.replace(',', ' ').split()]
-            except ValueError:
-                raise RuntimeError('the seconds must be numbers, like 0 3 4.5 10.') from None
-            if not times:
-                raise RuntimeError('enter the seconds of the frames, like 0 3 4.5 10.')
+            raise RuntimeError(f'No video found. Put videos in the CHROMAS data folder, {cb.settings()["data_dir"]}.')
+        times = self._times()
+        if self.how_in.value == 'At these seconds' and not times:
+            raise RuntimeError('enter the seconds of the frames, like 0 3 4.5 10.')
         d = self._dir()
         written = ct.export_frames(self.video_in.value, d, int(self.n_in.value), times)
-        return (f'Done: {len(written)} frame(s) in {d / "images"}. Next: drafts (step 3) or paint them (step 4); add '
+        return (f'Done: {len(written)} frame(s) in {d / "images"}. Next: paint them (section 2); add '
                 'frames from other videos too.')
 
     def _drafts(self):
@@ -501,7 +1067,7 @@ class TrainingTab:
             raise RuntimeError('no lookup table found: make one with the colour picker in the Datasets tab.')
         d = self._dir()
         if not any((d / 'images').glob('*.png')):
-            raise RuntimeError('this set has no frames yet: export some first (step 2).')
+            raise RuntimeError('this set has no frames yet: save some first (section 1).')
         before = {p.name for p in (d / 'painted').glob('*.png')}
         ct.draft_masks(d, self.lookup_in.value)
         times_file = d / 'painted' / DRAFT_TIMES
@@ -512,12 +1078,12 @@ class TrainingTab:
         new = [p for p in (d / 'painted').glob('*.png') if p.name not in before]
         times.update({p.name: p.stat().st_mtime for p in new})
         times_file.write_text(json.dumps(times, indent=1), encoding='utf-8')
-        return f'Done: {len(new)} draft(s) in {d / "painted"}. Next: correct them by hand (step 4).'
+        return f'Done: {len(new)} draft(s) in {d / "painted"}. Next: correct them in Paint (section 2).'
 
     def _open_folder(self, _):
         p = self._dir() / 'painted'
         if not p.is_dir():
-            self._say('Nothing to open yet: export frames (step 2) and make drafts (step 3) first.')
+            self._say('Nothing to open yet: save frames (section 1) and make drafts (section 2) first.')
         elif os.name == 'nt':
             os.startfile(str(p))                                  # the dashboard runs on this computer
             self._say(f'Opened {p}. The frames are in {p.parent / "images"}.')
@@ -532,22 +1098,23 @@ class TrainingTab:
 
     def _masks(self):
         d = self._dir()
+        pe.paint_back(d, self._log)                    # paint saved in Paint and not brought back yet
         if not (d / 'painted').is_dir():
-            raise RuntimeError('no paint layers in this set: make drafts (step 3) or paint (step 4) first.')
+            raise RuntimeError('no paint in this set: make drafts or paint in Paint first (section 2).')
         ct.convert_masks(d)
         if ct.check(d) != 0:
             raise RuntimeError('the check found problems (listed in the output below).')
-        return f'Done: masks of {d.name} are ready. Do the same for the other set, then train (6a or 6b).'
+        return f'Done: masks of {d.name} are ready. Do the same for the other set, then train (section 4).'
 
     # ── step 6 ───────────────────────────────────────────────────────────────────
     def _need_masks(self, d):
         if not any((d / 'masks').glob('*.png')):
-            raise RuntimeError(f'{d.relative_to(TRAIN_ROOT).as_posix()} has no masks yet: make them (step 5).')
+            raise RuntimeError(f'{d.relative_to(TRAIN_ROOT).as_posix()} has no masks yet: make them (section 3).')
 
     def _crops(self):
         d = TRAIN_ROOT / self.train_set.value
         self._need_masks(d)
-        dest = ct.make_crops(d, int(self.size_in.value), int(self.per_in.value))
+        dest = ct.make_crops(d, int(self.size_in.value), int(self.per_in.value), self._crop_choice())
         return f'Done: crops are in {dest}. Next: train the random forest.'
 
     def _train_forest(self):
@@ -560,23 +1127,26 @@ class TrainingTab:
             if not d.is_dir():
                 raise RuntimeError('no crops yet: press Make crops, or choose "Full frames".')
         self._need_masks(d)
-        pkl = cb.train_forest(d, name, self._log)
-        return f'Done: random forest saved as {pkl}. Next: score it on the test set (step 7).'
+        quick = self.rf_mode.value == 'quick'
+        self.job['rf_quick'] = quick
+        pkl = cb.train_forest(d, name, self._log, quick=quick, trees=int(self.rf_trees.value or 32),
+                              depth=int(self.rf_depth.value or 0))
+        return f'Done: random forest saved as {pkl}. Next: score it on the test set (section 5).'
 
     def _train_network(self):
         d = TRAIN_ROOT / self.train_set.value
         self._need_masks(d)
         if ct.check(d) != 0:
-            raise RuntimeError('the training set has problems (listed below): fix them in step 5 first.')
+            raise RuntimeError('the training set has problems (listed below): fix them in section 3 first.')
         name = self.nn_name.value.strip()
         info = self.ready.get('info') or {}
         if info.get('torch') and not info.get('patched'):
-            raise RuntimeError('the CHROMAS training patch is not applied (step 0): chromas train would stop at once.')
+            raise RuntimeError('the CHROMAS training patch is not applied (see Setup): chromas train would stop at once.')
         model = cb.train_network(d, name, int(self.epochs_in.value), int(self.val_in.value), self.start_in.value or None,
                                  self._log)
         self.run_sel.options = {'(choose a run)': ''} | run_results()
         self.run_sel.value = str(model.parent)
-        return f'Done: network saved as {model}. Its plots are shown under 6b. Next: score it (step 7).'
+        return f'Done: network saved as {model}. Its plots are shown under the network in section 4. Next: score it (section 5).'
 
     # ── step 7 ───────────────────────────────────────────────────────────────────
     def _score(self):
@@ -617,7 +1187,7 @@ class TrainingTab:
         model = self.use_in.value
         form = chromas_view.run_form_widgets()
         if not model:
-            self._say('Failed: no trained model yet (6a or 6b).')
+            self._say('Failed: no trained model yet (section 4).')
             return
         if form is None:
             self._say(f'Failed: the Run CHROMAS form is not open yet. Open the Datasets tab once, then press this again '
