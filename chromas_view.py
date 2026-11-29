@@ -121,7 +121,7 @@ def run_form():
     video_in = pn.widgets.AutocompleteInput(name='Video (file name or full path)', options=cb.source_video_names(st), restrict=False,
                                             case_sensitive=False, min_characters=0, placeholder='example.mp4', width=420)
     refresh_videos_btn = pn.widgets.Button(name='Refresh', width=80)
-    refresh_videos_btn.on_click(lambda _: setattr(video_in, 'options', cb.source_video_names(st)))   # a video added to the data folder
+    refresh_videos_btn.on_click(lambda _: (setattr(video_in, 'options', cb.source_video_names(st)), _model_options()))   # a video added to the data folder
     name_in = pn.widgets.TextInput(name='Dataset name (empty = the video name)', value='', width=240,
                                    placeholder='e.g. chromas_example')
     method_in = pn.widgets.Select(name='Segmentation', options=cb.METHODS, value=st['method'], width=200)
@@ -159,7 +159,24 @@ def run_form():
             gpu_in.disabled = False
             gpu_in.name = 'Use GPU (could not check for a GPU)'
     gpu_poller = dataset_state.poll_while_running(_show_gpu, lambda: not _gpu['checked'], period=1000)
-    weights_in = pn.widgets.TextInput(name='Model file (neuralnet: .pth, empty = models/ folder; randomforest: your trained .pkl, required)', value='', width=420)
+    # a drop-down of the trained models for the chosen method; any other path can still be typed
+    weights_in = pn.widgets.AutocompleteInput(
+        name='Model file (choose from the list, or type a path; neuralnet: empty = the supplied network)', options={},
+        restrict=False, case_sensitive=False, min_characters=0, placeholder='click to see the models', width=520)
+
+    def _model_options(*_):
+        """The models for the chosen method: random forests in <CHROMAS>/training_runs/; networks there, in
+        models/ of this project and the supplied one."""
+        opts = {}
+        if method_in.value == 'randomforest':
+            runs = cb.training_runs_dir(st)
+            for p in sorted(runs.glob(f'*/{cb.RF_MODEL_NAME}')) if runs.is_dir() else []:
+                opts[f'{p.parent.name}  (random forest, {p.stat().st_size / 1e6:.0f} MB)'] = str(p)
+        elif method_in.value == 'neuralnet':
+            for p in sorted((cb.BASE_DIR / 'models').glob('*.pth')) if (cb.BASE_DIR / 'models').is_dir() else []:
+                opts[f'models: {p.name}'] = str(p)
+            opts.update(cb.network_models(st))
+        weights_in.options = opts
     if pn.state.curdoc is None:
         _RUN_FORM_NO_DOC['form'] = (method_in, weights_in)
     else:
@@ -176,6 +193,7 @@ def run_form():
 
     def _weights_visible(*_):
         weights_in.visible = method_in.value != 'lookup'       # lookup takes its colours from the colour picker below
+        _model_options()
 
     method_in.param.watch(_weights_visible, 'value')
     _weights_visible()
