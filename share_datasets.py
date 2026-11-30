@@ -163,6 +163,7 @@ def dataset_info(name, db=None):
     s = summ.get('settings', {})
     rows = [('dataset', name), ('original_video', attrs.get('original_video', '')),
             ('chromas_result', info.get('dataset', '')), ('segmentation_method', db.get('method') or 'unknown'),
+            ('segmentation_postprocess', run.get('segmentation_postprocess', '') or 'as in CHROMAS (unmodified)'),
             ('fps', info.get('fps', '')), ('frames_measured', info.get('n_frames', '')),
             ('chunks', info.get('n_chunks', '')), ('chromatophores_numbered', info.get('n_chromatophores', '')),
             ('chromatophores_measured', measured), ('focus_threshold', attrs.get('focus_threshold', '')),

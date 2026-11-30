@@ -154,7 +154,7 @@ The tabs come in two groups, each following its own choice in the sidebar: the C
 ### What it does
 
 * **Runs CHROMAS from the dashboard:** the dashboard starts CHROMAS in its own environment (chunking, segmentation, registration, stitching, area), then loads the result and chooses it in the sidebar.
-* **Three segmentation methods:** a **lookup table** (colours you choose in the built-in colour picker; no weights needed), a **random forest** trained on your own painted frames, and the CHROMAS **neural network** (needs the trained weights, which are not shipped), which can be fine-tuned on the same frames. The **Training** tab takes you through both step by step.
+* **Three segmentation methods:** a **lookup table** (colours you choose in the built-in colour picker; no weights needed), a **random forest** trained on your own painted frames, and the CHROMAS **neural network** (needs the trained weights, which are not shipped), which can be fine-tuned on the same frames. The **Training** tab takes you through both step by step. For the random forest there is also **randomforest, keep small chromatophores**, a **squid-project modification** (not part of CHROMAS; CHROMAS itself is not changed): the same CHROMAS run, but the clean-up after the forest removes only specks under 4 px instead of everything narrower than about 5 px, so relaxed chromatophores are kept ([docs/TRAINING_THE_NETWORK.md](docs/TRAINING_THE_NETWORK.md)). Datasets made with it are marked `randomforest-keep-small`.
 * **Stores the results in DuckDB:** the area of every chromatophore in every frame, the focus check and a record of each run go to `processed/gl_chromas.duckdb` (tables `chromas_runs`, `chromas_areas` and `chromas_focus`). Everything else the tabs use (positions, quality checks, wedges, motor units, activation results) stays in files in `processed/chromas_export/<dataset>/` and `processed/chromas_activation/<dataset>/`. DuckDB is pinned to 2.0, because a file written by 2.0 cannot be opened by 1.x.
 
 ### The CHROMAS tabs
@@ -283,6 +283,7 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 |   training_view.py                    the Training tab (random forest and neural network, step by step)
 |   paint_edit.py                       Training tab: opens a frame in Microsoft Paint ready to correct and brings the paint back
 |   rf_quick_train.py                   Training tab: a quick random forest (32 trees, no settings search; CHROMAS environment)
+|   rf_keep_small.py                    squid MODIFICATION of CHROMAS's forest run: keeps small chromatophores (CHROMAS environment)
 |   share_datasets.py                   Share datasets (CSV) button: zips of a dataset's CSV files with a README for students
 |   rf_training_view.py                 helpers of the Training tab (training sets, videos, lookup tables, models)
 |   video_view.py, video_prep.py        the Video tab and the ffmpeg / ffprobe steps behind it

@@ -39,7 +39,14 @@ PROCESSED_DIR = BASE_DIR / 'processed'
 EXPORT_DIR = PROCESSED_DIR / 'chromas_export'
 CHROMAS_DB_PATH = PROCESSED_DIR / 'gl_chromas.duckdb'
 EXPORT_SCRIPT = BASE_DIR / 'chromas_export.py'
-METHODS = ['lookup', 'neuralnet', 'randomforest']
+# 'randomforest-keep-small' is a SQUID-PROJECT MODIFICATION, not a CHROMAS method: CHROMAS's own random-forest run
+# (chromas run --method randomforest) with its clean-up after the forest (erosion x2, dilation x2, closing) replaced by
+# one that keeps small chromatophores (rf_keep_small.py).  CHROMAS's files are not changed.
+RF_KEEP_SMALL = 'randomforest-keep-small'
+KEEP_SMALL_SCRIPT = BASE_DIR / 'rf_keep_small.py'
+METHODS = ['lookup', 'neuralnet', 'randomforest', RF_KEEP_SMALL]
+METHOD_LABELS = {'lookup': 'lookup', 'neuralnet': 'neuralnet', 'randomforest': 'randomforest (CHROMAS clean-up)',
+                 RF_KEEP_SMALL: 'randomforest, keep small chromatophores (squid modification)'}
 # `chromas run` prints a screenful of harmless click warnings (options it declares twice) that would bury real errors.
 _NOISE = re.compile(r'UserWarning: The parameter .* is used more than once|^\s+(self\.|parser = |pieces = )|'
                     r'SyntaxWarning|^\s+weights = |'
@@ -421,7 +428,7 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
             raise RuntimeError(f'The neuralnet method needs a weights file, not found: {weights_file}. Copy '
                                'model_weights/sepia_2classes_fcn_resnet50.pth from Chromas2025.zip (Edmond, '
                                'doi 10.17617/3.MJI3HA) to that place, or use the lookup method (interactive).')
-    elif method == 'randomforest':
+    elif method in ('randomforest', RF_KEEP_SMALL):
         # A random forest has no supplied model: it is trained on the lab's own painted frames
         # (`chromas train ... -m rf`, or the training form in the Datasets tab) and saved as rf_segmentation_model_wrapper.pkl.
         if not weights:
@@ -450,8 +457,11 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
     zarr_path = st['output_dir'] / f'{dataset_id}.zarr'     # a new name: dataset_in_use() was checked above
     # In `chromas run` the flags of the single steps become options that take a value, so a bare
     # `--force-overwrite` swallows the next argument and fails with exit code 2: they need `true`.
-    cmd = [st['chromas_exe'], 'run', video, '--output-name', zarr_path, '--force-overwrite', 'true',
-           '--method', method,
+    # randomforest-keep-small: the same `chromas run`, started through rf_keep_small.py in the CHROMAS Python, which
+    # swaps only the clean-up after the forest (a squid-project modification; see that file)
+    start = ([st['python_exe'], KEEP_SMALL_SCRIPT] if method == RF_KEEP_SMALL else [st['chromas_exe']])
+    cmd = start + ['run', video, '--output-name', zarr_path, '--force-overwrite', 'true',
+           '--method', 'randomforest' if method == RF_KEEP_SMALL else method,
            '--focus-threshold', focus_threshold if focus_threshold is not None else st['focus_threshold'],
            '--min-chunk-duration', min_chunk_frames if min_chunk_frames is not None else st['min_chunk_frames']]
     if weights_file:
@@ -462,6 +472,10 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
         cmd += ['--n-workers', st['n_workers']]
     if gpu:
         cmd += ['--gpu', 'true']
+    if method == RF_KEEP_SMALL:
+        log('NOTE: randomforest, keep small chromatophores is a squid-project MODIFICATION of CHROMAS: CHROMAS runs as '
+            'usual, but after the forest, regions under 4 px are removed and holes under 20 px filled instead of '
+            "CHROMAS's clean-up (erosion x2, dilation x2, closing), which erases chromatophores narrower than about 5 px.")
     clicked = method == 'lookup' and weights_file is None
     table = st['output_dir'] / 'lookup_table.npz'           # where CHROMAS saves the clicked table
     started = datetime.now().timestamp()
@@ -999,10 +1013,21 @@ def load_into_duckdb(dataset_id, export_dir, video_path=None, zarr_path=None, me
     return n
 
 
+def keep_small_dataset(zarr_path):
+    """The squid modification's note if the dataset was made with rf_keep_small.py (its attribute
+    segmentation_postprocess), else ''."""
+    try:
+        return json.loads((Path(zarr_path) / '.zattrs').read_text(encoding='utf-8')).get('segmentation_postprocess', '')
+    except (OSError, ValueError, AttributeError):
+        return ''
+
+
 def import_dataset(zarr_path, dataset_id=None, video_path=None, method=None, log=print):
     """Export a finished CHROMAS dataset and load it into DuckDB."""
     zarr_path = Path(zarr_path)
     dataset_id = dataset_id or zarr_path.stem
+    if keep_small_dataset(zarr_path) and method in (None, 'randomforest'):
+        method = RF_KEEP_SMALL                  # made with rf_keep_small.py: record the modification, whoever imports it
     out = export_dataset(zarr_path, dataset_id, log)
     n = load_into_duckdb(dataset_id, out, video_path=video_path, zarr_path=zarr_path, method=method)
     log(f'Loaded {n} area values of "{dataset_id}" into {CHROMAS_DB_PATH.name}')
@@ -1047,6 +1072,10 @@ def run_and_import(video, name=None, method=None, focus_threshold=None, gpu=Fals
                                                             new_lookup, min_chunk_frames)
     done = import_dataset(zarr_path, dataset_id, video_path=video, method=method or st['method'], log=log)
     update_run_info(dataset_id, areas_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'))
+    note = keep_small_dataset(zarr_path)
+    if note:
+        update_run_info(dataset_id, segmentation_postprocess=note)
+        log(f'Recorded with the dataset: {note}.')
     if (method or st['method']) == 'lookup':
         # keep the colours that made this result with the result (in this project's export folder, not in CHROMAS's
         # output folder), so it can be told later which colours were used

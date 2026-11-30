@@ -434,7 +434,9 @@ class TrainingTab:
                     'Compares each method with your painting on test frames it never trained on. **Dice** and **IoU**: '
                     'overlap with your mask, 1 = identical. **Precision** low = it marks debris or the electrode. '
                     '**Recall** low = it misses or shrinks chromatophores. **Found**: your chromatophores it touches. '
-                    '**Extra**: regions it marks that are not chromatophores. Use a trained model only if it clearly '
+                    '**Extra**: regions it marks that are not chromatophores. Each random forest is scored twice: with '
+                    'CHROMAS\'s clean-up after the forest, and with the **keep small** squid modification (Run CHROMAS '
+                    'method *randomforest, keep small chromatophores*). Use a trained model only if it clearly '
                     'beats lookup; otherwise keep lookup, which is faster.', sizing_mode='stretch_width'),
                 pn.Row(self.score_lookup, self.score_forests, self.score_nets), pn.Row(self.score_btn),
                 self.score_view,
@@ -1194,7 +1196,10 @@ class TrainingTab:
                       f'(or put {model} in its Model file box).')
             return
         method_in, weights_in = form
-        method_in.value = 'randomforest' if model.endswith('.pkl') else 'neuralnet'
+        if not model.endswith('.pkl'):
+            method_in.value = 'neuralnet'
+        elif method_in.value not in ('randomforest', cb.RF_KEEP_SMALL):
+            method_in.value = cb.RF_KEEP_SMALL          # keeps the small chromatophores (squid modification)
         weights_in.value = model
         self._say(f'Done: Run CHROMAS in the Datasets tab now uses {method_in.value} with {Path(model).name}.')
 

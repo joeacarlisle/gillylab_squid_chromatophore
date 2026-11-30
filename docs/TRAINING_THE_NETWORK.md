@@ -146,6 +146,33 @@ training takes far longer. So painted specks and holes under 4 pixels are left o
 and of the masks *Quick* trains on, and *Quick* never uses a scale under 0.5 pixel. The set's own masks are not
 changed. *Search the best settings* on *Full frames* uses the masks as they are: avoid it, or clean specks in Paint.
 
+**Small chromatophores: CHROMAS's clean-up and the squid modification.** After the forest has labelled a frame,
+CHROMAS cleans the result: it shrinks every region by 1 pixel twice, grows it back twice and fills small gaps
+(binary erosion, erosion, dilation, dilation, closing). This removes noise, but it also erases every region narrower
+than about 5 pixels, and relaxed Humboldt squid chromatophores are often only 3-6 pixels across: on the painted
+training frames it removed 252 of 509 regions (median 12 px), even with a perfect forest. The lookup method and the
+network have no such step.
+
+So Run CHROMAS (Datasets tab) offers two random-forest methods:
+
+| Method | What it is |
+|---|---|
+| *randomforest (CHROMAS clean-up)* | CHROMAS as it is: `chromas run --method randomforest`. |
+| *randomforest, keep small chromatophores (squid modification)* | **A modification made in this project, not part of CHROMAS.** The same `chromas run`, started through `rf_keep_small.py` in the CHROMAS Python, which replaces only the clean-up after the forest: regions under 4 pixels are removed and holes under 20 pixels filled. CHROMAS's files are not changed. |
+
+A dataset made with the modification records it: in the dataset itself (attribute `segmentation_postprocess` of the
+`.zarr`), as method `randomforest-keep-small` in the Datasets table, in `run_info.json` and in the
+`segmentation_postprocess` row of a shared dataset's `dataset_info.csv`. Do not compare datasets segmented with
+different methods (lookup, the CHROMAS clean-up, the modification) with each other: their areas differ. In section 5,
+each forest is scored twice, once with each clean-up, so you can see what the modification changes on your test
+frames (on two TS frames with `rf_v1_mix` it raised the chromatophores found from about half to 89-95 % of lookup's,
+with no loss of precision). **Use it in Run CHROMAS** chooses the modification for a forest unless the CHROMAS
+clean-up is already chosen. From the command line:
+
+```
+C:\Users\<you>\gillylab_chromas\.venv\Scripts\python rf_keep_small.py run <video> --output-name <out>.zarr --method randomforest --weights <forest>.pkl
+```
+
 From the command line, *Quick* is (in the squid project folder, with the CHROMAS Python):
 
 ```

@@ -124,7 +124,8 @@ def run_form():
     refresh_videos_btn.on_click(lambda _: (setattr(video_in, 'options', cb.source_video_names(st)), _model_options()))   # a video added to the data folder
     name_in = pn.widgets.TextInput(name='Dataset name (empty = the video name)', value='', width=240,
                                    placeholder='e.g. chromas_example')
-    method_in = pn.widgets.Select(name='Segmentation', options=cb.METHODS, value=st['method'], width=200)
+    method_in = pn.widgets.Select(name='Segmentation', options={cb.METHOD_LABELS[m]: m for m in cb.METHODS},
+                                  value=st['method'], width=420)
     focus_in = pn.widgets.FloatInput(name='Focus threshold', value=st['focus_threshold'], step=0.005, width=140)
     minchunk_in = pn.widgets.IntInput(name='Min chunk (frames)', value=st['min_chunk_frames'], step=10, start=10, width=140)
     gpu_in = pn.widgets.Checkbox(name='Use GPU', value=False)
@@ -168,7 +169,7 @@ def run_form():
         """The models for the chosen method: random forests in <CHROMAS>/training_runs/; networks there, in
         models/ of this project and the supplied one."""
         opts = {}
-        if method_in.value == 'randomforest':
+        if method_in.value in ('randomforest', cb.RF_KEEP_SMALL):
             runs = cb.training_runs_dir(st)
             for p in sorted(runs.glob(f'*/{cb.RF_MODEL_NAME}')) if runs.is_dir() else []:
                 opts[f'{p.parent.name}  (random forest, {p.stat().st_size / 1e6:.0f} MB)'] = str(p)
@@ -283,7 +284,7 @@ def run_form():
 
     def _cards_visibility(*_):
         picker_card.visible = window_card.visible = method_in.value == 'lookup'
-        train_card.visible = method_in.value in ('randomforest', 'neuralnet')
+        train_card.visible = method_in.value in ('randomforest', cb.RF_KEEP_SMALL, 'neuralnet')
     method_in.param.watch(_cards_visibility, 'value')
     _cards_visibility()
 
@@ -352,8 +353,11 @@ def run_form():
                          'CHROMAS\'s own window, where you click the **background first, then at least one '
                          'chromatophore**, then press Q (every run, as `chromas run` does). '
                          '**Neuralnet** needs no clicks: it uses the supplied network, or one you fine-tuned, given in the '
-                         'box below. **Randomforest** needs the model file you trained, in the box below. Both are trained '
-                         'in the **6 Training** tab.', sizing_mode='stretch_width'),
+                         'box below. **Randomforest** needs the model file you trained, in the box below; *randomforest (CHROMAS clean-up)* '
+                         'is CHROMAS as it is, *randomforest, keep small chromatophores* is a **squid-project modification**: '
+                         'the same CHROMAS run, but the clean-up after the forest removes only specks under 4 px instead of '
+                         'everything narrower than about 5 px, so relaxed chromatophores are kept (recorded with the dataset). The forest and the '
+                         'network are trained in the **6 Training** tab.', sizing_mode='stretch_width'),
                      pn.Row(weights_in),
                      picker_card, window_card, train_card,
                      pn.Row(run_btn, job_text, stop_btn, sizing_mode='stretch_width', align='center'), job_bar,

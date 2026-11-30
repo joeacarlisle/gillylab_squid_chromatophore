@@ -49,14 +49,29 @@ def lookup_predictor(path):
     return lambda rgb: segment_image_with_lookup(rgb, table) > 0
 
 
-def forest_predictor(path):
-    """A random forest model trained with `chromas train -m rf`; same clean-up as CHROMAS applies after predicting.
+_PREDICTED = {}
+
+
+def forest_predictor(path, cleanup='chromas'):
+    """A random forest model (`chromas train -m rf` or rf_quick_train.py) with the clean-up after predicting:
+    'chromas' = CHROMAS's own (erosion x2, dilation x2, closing), 'keep-small' = the squid-project modification
+    (rf_keep_small.keep_small: specks under 4 px removed, holes under 20 px filled).  The forest predicts once per
+    frame for both.
 
     The .pkl is a Python pickle: it can run code when loaded, so only score files you trained yourself."""
     import joblib
-    from chromas.source.segmentation.segmentation_randomforest import postprocess
     wrapper = joblib.load(path)
-    return lambda rgb: postprocess(np.asarray(wrapper.predict(rgb)).astype(np.uint8)) > 0
+    if cleanup == 'keep-small':
+        from rf_keep_small import keep_small as post
+    else:
+        from chromas.source.segmentation.segmentation_randomforest import postprocess as post
+
+    def run(rgb):
+        key = (str(path), id(rgb))                  # both clean-ups of one forest share one prediction per frame
+        if _PREDICTED.get('key') != key:
+            _PREDICTED.update(key=key, value=np.asarray(wrapper.predict(rgb)).astype(np.uint8))
+        return post(_PREDICTED['value'].copy()) > 0
+    return run
 
 
 def network_predictor(weights, n_classes, arch='fcn_resnet50'):
@@ -95,6 +110,9 @@ def main(argv=None):
     ap.add_argument('--lookup', help='lookup_table.npz')
     ap.add_argument('--weights', nargs='+', default=[], help='one or more .pth files (network)')
     ap.add_argument('--forest', nargs='+', default=[], help='one or more random forest models (.pkl)')
+    ap.add_argument('--forest-cleanup', choices=['both', 'chromas', 'keep-small'], default='both',
+                    help="clean-up after the forest: CHROMAS's own, the squid modification that keeps small "
+                         'chromatophores, or both (two rows per forest; default)')
     ap.add_argument('--classes', type=int, default=2, help='classes of the network (2 for the supplied model)')
     ap.add_argument('--min-px', type=int, default=10, help='smallest region counted as a chromatophore')
     ap.add_argument('--out', help='write the scores to this CSV file')
@@ -103,7 +121,9 @@ def main(argv=None):
     if a.lookup:
         methods[f'lookup ({Path(a.lookup).name})'] = lookup_predictor(a.lookup)
     for f in a.forest:
-        methods[f'forest ({Path(f).parent.name}/{Path(f).name})'] = forest_predictor(f)
+        for c in (['chromas', 'keep-small'] if a.forest_cleanup == 'both' else [a.forest_cleanup]):
+            label = 'CHROMAS clean-up' if c == 'chromas' else 'keep small, squid modification'
+            methods[f'forest ({Path(f).parent.name}, {label})'] = forest_predictor(f, c)
     for w in a.weights:
         methods[f'network ({Path(w).name})'] = network_predictor(w, a.classes)
     if not methods:
