@@ -233,8 +233,8 @@ def make_copy(src, out_name=None, crop=None, crf=16, start=0.0, seconds=0.0, out
     return {'out': out, 'before': before, 'after': after, 'checks': checks, 'record': rec, 'ok': ok}
 
 
-def first_frame(path, crop=None, at=0.0):
-    """PNG bytes of the frame at ``at`` seconds; with ``crop`` a red rectangle shows what would be kept."""
+def read_frame(path, at=0.0):
+    """The frame at ``at`` seconds as a BGR array (full resolution)."""
     import cv2
     cap = cv2.VideoCapture(str(path))
     try:
@@ -245,6 +245,13 @@ def first_frame(path, crop=None, at=0.0):
         cap.release()
     if not ok:
         raise RuntimeError('Could not read a frame from the video.')
+    return frame
+
+
+def first_frame(path, crop=None, at=0.0):
+    """PNG bytes of the frame at ``at`` seconds; with ``crop`` a red rectangle shows what would be kept."""
+    import cv2
+    frame = read_frame(path, at)
     if crop:
         x, y, w, h = crop
         cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 0, 255), max(2, frame.shape[1] // 400))

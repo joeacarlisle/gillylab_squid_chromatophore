@@ -66,6 +66,41 @@ def extras_dir(dataset):
     return export_dir(dataset) / 'extras'
 
 
+def px_per_mm(dataset):
+    """Pixels per mm of a dataset's video, 0 if unknown: from calibration.json in its export folder (set on the
+    Chromatophores tab), else from its activation analysis settings.  A crop keeps the pixel size, so a cropped copy has
+    the same value as the original video; a resized copy does not."""
+    if not dataset:
+        return 0.0
+    for p, keys in ((export_dir(dataset) / 'calibration.json', ('px_per_mm',)),
+                    (ca.OUT_DIR / dataset / 'summary.json', ('px_per_mm',))):
+        try:
+            d = json.loads(p.read_text(encoding='utf-8'))
+            v = d.get(keys[0]) or (d.get('settings') or {}).get(keys[0])
+            if v:
+                return float(v)
+        except Exception:
+            continue
+    return 0.0
+
+
+def set_px_per_mm(dataset, value):
+    """Store pixels per mm for a dataset (calibration.json in its export folder)."""
+    if dataset and export_dir(dataset).is_dir():
+        (export_dir(dataset) / 'calibration.json').write_text(
+            json.dumps({'px_per_mm': float(value or 0)}, indent=2), encoding='utf-8')
+
+
+def area_text(px, unit, ppm):
+    """An area for display: '1846 px', or '0.0115 mm²' when mm² is chosen and pixels per mm is known."""
+    if unit == AREA_UNITS[1] and ppm:
+        return f'{px / ppm ** 2:.3g} mm²'
+    return f'{px:.0f} px'
+
+
+AREA_UNITS = ('pixels', 'mm²')
+
+
 def _read(path):
     path = Path(path)
     if not path.exists() or path.stat().st_size < 2:
@@ -211,6 +246,69 @@ def _background(dataset, width=900):
     return hv.RGB(cv2.cvtColor(small, cv2.COLOR_BGR2RGB), bounds=(0, -H, Wd, 0), kdims=['x_px', 'y_plot'])
 
 
+@functools.lru_cache(maxsize=4)
+def _territory_labels(path, mtime, width):
+    """territories.png (pixel value = chromatophore number) shrunk to `width` with nearest-neighbour, so labels stay
+    whole numbers.  Cached per file version."""
+    lab = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if lab is None:
+        return None, 0, 0
+    H, W = lab.shape[:2]
+    small = cv2.resize(lab, (width, int(round(H * width / W))), interpolation=cv2.INTER_NEAREST)
+    return small, W, H
+
+
+def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0):
+    """Layers that show the chosen chromatophores' areas on the map: each one's territory (the skin it can expand into)
+    filled in the colour of its curve, its outline, and a label with its area at rest and at its peak (pixels)."""
+    from replay_view import cell_colour
+    cells = [int(c) for c in (cells or [])]
+    p = export_dir(dataset) / 'territories.png'
+    if not cells or not p.exists():
+        return []
+    small, W, H = _territory_labels(str(p), p.stat().st_mtime, width)
+    if small is None:
+        return []
+    h, w = small.shape[:2]
+    rgba = np.zeros((h, w, 4), np.uint8)
+    paths, labels = [], []
+    k = W / w                                         # full-frame pixels per shrunk pixel
+    for c in cells:
+        mask = small == c
+        if not mask.any():
+            continue
+        colour = cell_colour(cells, c).lstrip('#')
+        rgb = [int(colour[i:i + 2], 16) for i in (0, 2, 4)]
+        rgba[mask] = rgb + [110]                       # about 43 % opaque: the pigment below still shows
+        cs, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in cs:
+            xy = cnt[:, 0, :].astype(float) * k
+            xy = np.vstack([xy, xy[:1]])
+            paths.append({'x': xy[:, 0], 'y': -xy[:, 1], 'colour': '#' + colour})
+        row = m[m['chromatophore'] == c]
+        if len(row):
+            r = row.iloc[0]
+            ys, xs = np.nonzero(mask)
+            cx = float(xs.mean() * k)
+            below = ys.max() * k < 0.9 * H                    # room under the territory, else put the label above it
+            align = 'left' if cx < W / 3 else ('right' if cx > 2 * W / 3 else 'center')
+            labels.append({'x': {'left': float(xs.min() * k), 'right': float(xs.max() * k)}.get(align, cx),
+                           'y': (-float(ys.max() * k) - 0.01 * H) if below else (-float(ys.min() * k) + 0.01 * H),
+                           'colour': '#' + colour, 'align': align, 'base': 'top' if below else 'bottom',
+                           'text': f"#{c}: {area_text(r['rest_px'], unit, ppm)} at rest, "
+                                   f"{area_text(r['peak_px'], unit, ppm)} at peak"})
+    out = [hv.RGB(rgba, bounds=(0, -H, W, 0), kdims=['x_px', 'y_plot'], vdims=['R', 'G', 'B', 'A'])]
+    if paths:
+        for col in dict.fromkeys(p_['colour'] for p_ in paths):           # one layer per colour: Path colours by value
+            out.append(hv.Path([{'x': p_['x'], 'y': p_['y']} for p_ in paths if p_['colour'] == col], ['x', 'y']).opts(
+                color=col, line_width=2.5))
+    for lab_ in labels:                                   # one layer per label: each has its own colour and anchor
+        out.append(hv.Labels(pd.DataFrame([lab_]), ['x', 'y'], ['text']).opts(
+            text_color=lab_['colour'], text_font_size='9pt', text_font_style='bold', text_align=lab_['align'],
+            text_baseline=lab_['base'], background_fill_color='white', background_fill_alpha=0.85))
+    return out
+
+
 TOP_N_DEFAULT = 8          # set from chromas_view.TOP_N: how many chromatophores the Reset map button chooses
 
 
@@ -260,8 +358,9 @@ def _map_frame(m):
 
 
 # ── Views ───────────────────────────────────────────────────────────────────────
-def map_view(dataset, cells_sel):
-    """Map of the chromatophores; clicking or box-selecting sets the chosen chromatophores (cells_sel)."""
+def map_view(dataset, cells_sel, units=None, ppm_in=None):
+    """Map of the chromatophores; clicking or box-selecting adds to the chosen chromatophores (cells_sel), whose area
+    curves are drawn over each other in the graph below (or, in 'Shows only it' mode, replaces them)."""
     d = load(dataset)
     m = measures(d).reset_index()
     if not len(m):
@@ -270,6 +369,15 @@ def map_view(dataset, cells_sel):
     measure = pn.widgets.Select(name='Colour by', options=list(MEASURES), value='activity (5-95% range / median)',
                                 width=260)
     picture = pn.widgets.Checkbox(name='Territory picture behind', value=True)
+    area_on = pn.widgets.Checkbox(name='Area overlay of chosen chromatophores', value=True)
+    click_mode = pn.widgets.RadioButtonGroup(name='A click', options=list(CLICK_MODES), value=CLICK_MODES[0],
+                                             button_type='primary', button_style='outline', width=260)
+    clear_btn = pn.widgets.Button(name='Clear graph', width=110)
+
+    def _clear(_):
+        # empty the area graph, so the next clicks start a new comparison
+        cells_sel.value = []
+    clear_btn.on_click(_clear)
     show_mm = pn.widgets.Checkbox(name=f'Motion markers ({mm["chromatophore"].nunique() if len(mm) else 0})',
                                   value=False, disabled=not len(mm))
     method = pn.widgets.Select(name='Groups from', options=group_methods(dataset), width=260)
@@ -279,7 +387,7 @@ def map_view(dataset, cells_sel):
     m['y_plot'] = -m['y_px']
     m['size'] = np.clip(np.sqrt(m['rest_px'].fillna(1)) * 0.9 + 4, 5, 26)
 
-    def plot(meas, pic, show_markers, meth, nums, cells):
+    def plot(meas, pic, show_markers, meth, nums, cells, area, unit, ppm):
         col = MEASURES[meas]
         mm_ = m.copy()
         if col == 'group':
@@ -299,9 +407,15 @@ def map_view(dataset, cells_sel):
 
         def _picked(index):
             if index:
-                _choose(cells_sel, [int(mm_.iloc[i]['chromatophore']) for i in index])
+                ids = [int(mm_.iloc[i]['chromatophore']) for i in index]
+                if click_mode.value == CLICK_MODES[0]:
+                    _add_to(cells_sel, ids)
+                else:
+                    _choose(cells_sel, ids)
         sel.add_subscriber(_picked)
         layers = [bg] if (pic and bg is not None) else []
+        if area:
+            layers += _area_overlay(dataset, m, cells, unit=unit, ppm=ppm)
         layers.append(pts)
         if show_markers and len(mm):
             mk = m[m['chromatophore'].isin(mm['chromatophore'])]
@@ -310,7 +424,7 @@ def map_view(dataset, cells_sel):
         layers += _number_layers(m, nums, cells)
         ov = hv.Overlay(layers).opts(**_map_size(m, 640), xaxis=None, yaxis=None, active_tools=['tap'],
                                      hooks=[_keep_proportions],
-                                     title='Click a chromatophore, or drag a box (box-select tool), to plot it below',
+                                     title='Click chromatophores (or drag a box) to add their areas to the graph below',
                                      **_map_frame(m))
         return wide(ov)
 
@@ -324,10 +438,14 @@ def map_view(dataset, cells_sel):
         cells_sel.param.trigger('value')
     reset_btn.on_click(_reset)
 
-    return pn.Column(pn.Row(measure, method, pn.Column(pn.Spacer(height=10), picture, show_mm),
+    return pn.Column(pn.Row(measure, method, pn.Column(pn.Spacer(height=10), picture, show_mm, area_on),
                             pn.Column(pn.Spacer(height=22), reset_btn)),
                      pn.Row(pn.pane.Markdown('**Chromatophore numbers:**', margin=(14, 5, 0, 10)), numbers),
-                     pn.bind(plot, measure, picture, show_mm, method, numbers, cells_sel))
+                     pn.Row(pn.pane.Markdown('**A click on the map:**', margin=(14, 5, 0, 10)), click_mode, clear_btn,
+                            pn.pane.Markdown('*Add to graph: each click adds that chromatophore\'s curve; click it again '
+                                             'to remove it.*', margin=(14, 5, 0, 10))),
+                     pn.bind(plot, measure, picture, show_mm, method, numbers, cells_sel, area_on,
+                             units if units is not None else AREA_UNITS[0], ppm_in if ppm_in is not None else 0.0))
 
 
 def _number_layers(m, nums, cells):
@@ -357,6 +475,25 @@ def _number_layers(m, nums, cells):
             text_color='colour', text_font_size='11pt', text_font_style='bold', text_align='left',
             background_fill_color='white', background_fill_alpha=0.85))
     return out
+
+
+CLICK_MODES = ('Add to graph', 'Show only it')
+MAX_CHOSEN = 10
+
+
+def _add_to(cells_sel, ids):
+    """Add chromatophores to the chosen ones, so their area curves are drawn over the curves already in the graph.
+    A single click on one already chosen takes it out again.  At most MAX_CHOSEN: the earliest chosen drop out."""
+    allowed = set(cells_sel.options if isinstance(cells_sel.options, list) else list(cells_sel.options))
+    ids = [c for c in ids if c in allowed]
+    if not ids:
+        return
+    current = [int(c) for c in (cells_sel.value or [])]
+    if len(ids) == 1 and ids[0] in current:
+        new = [c for c in current if c != ids[0]]
+    else:
+        new = current + [c for c in ids if c not in current]
+    cells_sel.value = new[-MAX_CHOSEN:]
 
 
 def _choose(cells_sel, ids):

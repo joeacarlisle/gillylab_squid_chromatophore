@@ -369,10 +369,37 @@ def _in_db(dataset_id):
     return bool(dataset_id) and len(ds) and dataset_id in set(ds['dataset_id'])
 
 
+TIME_UNITS = ('seconds', 'frames')     # x axis of the area graph: time in the video, or frame number in the video
+
+
 def chromas_panel(dataset_sel):
     """The Chromatophores tab: areas of the dataset chosen in the sidebar selector `dataset_sel`."""
     cells_sel = pn.widgets.MultiSelect(name='Chromatophores', options=[], size=10, width=200)
-    relative = pn.widgets.Checkbox(name='Relative change (area / median - 1)', value=True)
+    relative = pn.widgets.Checkbox(name='Relative change (area / median - 1)', value=False)
+    units = pn.widgets.RadioButtonGroup(name='Area in', options=list(cv.AREA_UNITS), value=cv.AREA_UNITS[0],
+                                        button_type='primary', button_style='outline', width=200)
+    ppm_in = pn.widgets.FloatInput(name='Pixels per mm (of the original video)', value=0.0, start=0.0, step=1.0,
+                                   width=200)
+    ppm_state = {'loading': False}
+    time_units = pn.widgets.RadioButtonGroup(name='Time in', options=list(TIME_UNITS), value=TIME_UNITS[0],
+                                             button_type='primary', button_style='outline', width=200)
+
+    def _load_ppm(*_):
+        # the value saved for this dataset (a crop keeps the pixel size, so the original video's value applies)
+        ppm_state['loading'] = True
+        try:
+            ppm_in.value = cv.px_per_mm(dataset_sel.value)
+        finally:
+            ppm_state['loading'] = False
+
+    def _save_ppm(event):
+        if not ppm_state['loading'] and dataset_sel.value:
+            cv.set_px_per_mm(dataset_sel.value, event.new)
+    ppm_in.param.watch(_save_ppm, 'value')
+    # areas in mm² only make sense as absolute areas: choosing mm² turns the relative change off
+    units.param.watch(lambda e: setattr(relative, 'value', False) if e.new == cv.AREA_UNITS[1] else None, 'value')
+    dataset_sel.param.watch(_load_ppm, 'value')
+    _load_ppm()
 
     def _on_dataset(*_):
         if not _in_db(dataset_sel.value):
@@ -409,26 +436,43 @@ def chromas_panel(dataset_sel):
                                            alert_type='warning', sizing_mode='stretch_width'), pn.pane.Markdown(txt))
         return pn.pane.Markdown(txt)
 
-    def _areas(dataset_id, cells, rel):
+    def _areas(dataset_id, cells, rel, unit, ppm, tunit=None):
         if not _in_db(dataset_id) or not cells:
             return pn.pane.Markdown('*Select a dataset and chromatophores.*')
         with _timing('areas plot'):
-            return _areas_plot(dataset_id, cells, rel)
+            plot = _areas_plot(dataset_id, cells, rel, unit, ppm, tunit or TIME_UNITS[0])
+        if unit == cv.AREA_UNITS[1] and not ppm and not rel:
+            return pn.Column(pn.pane.Alert('Type the **pixels per mm** to show the areas in mm²; until then they are in '
+                                           'pixels.', alert_type='warning', sizing_mode='stretch_width'), plot,
+                             sizing_mode='stretch_width')
+        return plot
 
-    def _areas_plot(dataset_id, cells, rel):
-        df = _q(f'SELECT chunk, t_s, chromatophore, area FROM chromas_areas WHERE dataset_id = ? '
+    def _areas_plot(dataset_id, cells, rel, unit=cv.AREA_UNITS[0], ppm=0.0, tunit=None):
+        in_frames = tunit == TIME_UNITS[1]
+        df = _q(f'SELECT chunk, t_s, orig_frame, chromatophore, area FROM chromas_areas WHERE dataset_id = ? '
                 f'AND chromatophore IN ({",".join("?" * len(cells))}) ORDER BY chromatophore, t_s', (dataset_id, *cells))
-        df['value'] = df['area'] / df.groupby('chromatophore')['area'].transform('median') - 1 if rel else df['area']
+        in_mm2 = unit == cv.AREA_UNITS[1] and bool(ppm)
+        if in_mm2:
+            df['area_mm2'] = df['area'] / ppm ** 2
+        df['value'] = (df['area'] / df.groupby('chromatophore')['area'].transform('median') - 1 if rel
+                       else (df['area_mm2'] if in_mm2 else df['area']))
+        hover = ['chromatophore', hv.Dimension('area', label='area (px)')] + (
+            [hv.Dimension('area_mm2', label='area (mm²)')] if in_mm2 else []) + (
+            [hv.Dimension('t_s', label='time (s)')] if in_frames else [hv.Dimension('orig_frame', label='frame')])
+        ylab = 'relative area change' if rel else ('area (mm²)' if in_mm2 else 'area (pixels)')
         curves = []
         for c, d in df.groupby('chromatophore'):
             # a gap (out-of-focus part) is drawn as a break, not a straight line across it
             for _, seg in d.groupby('chunk'):
-                curves.append(hv.Curve(seg, hv.Dimension('t_s', label='time (s)'),
-                                       [hv.Dimension('value', label='relative change' if rel else 'area (px)'),
-                                        'chromatophore', hv.Dimension('area', label='area (px)')], label=f'#{c}').opts(
+                xdim = (hv.Dimension('orig_frame', label='frame') if in_frames else hv.Dimension('t_s', label='time (s)'))
+                curves.append(hv.Curve(seg, xdim,
+                                       [hv.Dimension('value', label='relative change' if rel else
+                                                     ('area (mm²)' if in_mm2 else 'area (px)'))] + hover,
+                                       label=f'#{c}').opts(
                     line_width=1.5, color=cell_colour(cells, c), tools=['hover'], hover_mode='vline'))   # colours as in the flowers and the replay
-        plot = hv.Overlay(curves).opts(height=340, responsive=True, xlabel='time in the video (s)', tools=['hover'],
-                                       ylabel='relative area change' if rel else 'area (pixels)', legend_position='right',
+        plot = hv.Overlay(curves).opts(height=340, responsive=True, tools=['hover'],
+                                       xlabel='frame in the video' if in_frames else 'time in the video (s)',
+                                       ylabel=ylab, legend_position='right',
                                        title='Area of each selected chromatophore')
         return pn.pane.HoloViews(plot, sizing_mode='stretch_width', linked_axes=False)
 
@@ -508,10 +552,12 @@ def chromas_panel(dataset_sel):
 
     view = pn.Column(
         pn.bind(_banner, dataset_sel),
-        pn.pane.Markdown('### Map'), _section(cv.map_view, cells_sel),
+        pn.pane.Markdown('### Map'), _section(cv.map_view, cells_sel, units, ppm_in),
         pn.pane.Markdown('### Chromatophore areas'),
-        pn.Row(pn.Column(cells_sel, relative, width=220),
-               pn.Column(pn.bind(_areas, dataset_sel, cells_sel, relative), sizing_mode='stretch_width'),
+        pn.Row(pn.Column(cells_sel, relative, pn.pane.Markdown('**Area in**', margin=(10, 5, 0, 10)), units, ppm_in,
+                         pn.pane.Markdown('**Time in**', margin=(10, 5, 0, 10)), time_units, width=220),
+               pn.Column(pn.bind(_areas, dataset_sel, cells_sel, relative, units, ppm_in, time_units),
+                         sizing_mode='stretch_width'),
                sizing_mode='stretch_width'),
         _lazy('All chromatophores (heat map)', lambda: pn.bind(_heatmap, dataset_sel)),
         _lazy('Sizes and activity', lambda: _section(cv.distributions_view)),

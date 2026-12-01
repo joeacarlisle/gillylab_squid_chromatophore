@@ -130,7 +130,8 @@ def settings():
             'weights': weights,
             'method': cfg.get('method', 'lookup'), 'focus_threshold': float(cfg.get('focus_threshold', 0.01)),
             'min_chunk_frames': int(cfg.get('min_chunk_frames', 100)),
-            'n_workers': int(cfg.get('n_workers', 2))}
+            'n_workers': int(cfg.get('n_workers', 2)),
+            'min_registration_points': int(cfg.get('min_registration_points', 40))}
 
 
 def check_install(st=None):
@@ -470,6 +471,8 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
         # Dask gives each worker (total memory / n_workers). CHROMAS's own default of 4 leaves ~4 GB each, too little to segment
         # 150 frames of 1920x1080 at once (frames fail silently and registration then sees an empty frame).
         cmd += ['--n-workers', st['n_workers']]
+    # registration needs this many round spots (10-1000 px) to line the frames up; CHROMAS's own default is 40
+    cmd += ['--min-num-points-to-detect', max(1, st['min_registration_points'])]
     if gpu:
         cmd += ['--gpu', 'true']
     if method == RF_KEEP_SMALL:

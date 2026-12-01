@@ -57,6 +57,9 @@ min_chunk_frames = 100            # shortest in-focus stretch (frames) kept as a
 n_workers = 2                      # Dask workers for chromas run; each gets (memory / n_workers). 1 = all memory for one worker
                                    # (slowest, safest); 1920x1080 video needs ~4-6 GB to segment 150 frames, more than the
                                    # 4 workers of CHROMAS's own default get. If a run dies with 'ran out of memory', set 1
+min_registration_points = 1        # chromas run --min-num-points-to-detect: round spots (10-1000 px, away from the edges)
+                                   # registration needs to line the frames up. CHROMAS's default is 40; fewer points give a
+                                   # rougher alignment, so check the territories on moving videos
 weights = "models/sepia_2classes_fcn_resnet50.pth"   # network for the neuralnet method (relative to this project;
                                    # stored with Git LFS). Missing or not downloaded: the copy in <home>/model_weights/ is used
 

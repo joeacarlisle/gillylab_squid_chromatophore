@@ -15,6 +15,8 @@ shades as needed.  Each pixel colour takes the class of the nearest clicked colo
 the clicked colours with k-means, so the result can differ a little at the edges).  suggest_clicks() proposes a first
 set of clicks from the frame's own colours, so the picker starts from a default and the person only corrects it.
 """
+import threading
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -41,17 +43,22 @@ def read_frame(video, seconds):
     path = cb.find_video(video)
     cap = cv2.VideoCapture(str(path))
     try:
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if not fps or fps <= 0 or n <= 0:
-            raise RuntimeError(f'Could not read the frame rate or length of {path.name}.')
-        frame = max(0, min(int(round(float(seconds) * fps)), n - 1))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
-        ok, bgr = cap.read()
-        if not ok:
-            raise RuntimeError(f'Could not read frame {frame} of {path.name}.')
+        return frame_from_capture(cap, path, seconds)
     finally:
         cap.release()
+
+
+def frame_from_capture(cap, path, seconds):
+    """Like read_frame, from a video already open in `cap` (kept open while the slider is dragged)."""
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if not fps or fps <= 0 or n <= 0:
+        raise RuntimeError(f'Could not read the frame rate or length of {path.name}.')
+    frame = max(0, min(int(round(float(seconds) * fps)), n - 1))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+    ok, bgr = cap.read()
+    if not ok:
+        raise RuntimeError(f'Could not read frame {frame} of {path.name}.')
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     h, w = rgb.shape[:2]
     small = rgb if w <= SHOW_WIDTH else cv2.resize(rgb, (SHOW_WIDTH, int(round(h * SHOW_WIDTH / w))),
@@ -178,6 +185,11 @@ class ColourPicker(param.Parameterized):
         self.frame = None
         self.table = None
         self._tap = None
+        # live slider: a background thread reads the newest slider position from a video kept open; frames are shown
+        # on the server's own thread, one at a time, so positions passed while one is on its way are skipped
+        self._doc = pn.state.curdoc
+        self._live = {'want': None, 'running': False, 'cap': None, 'path': None, 'shown': threading.Event()}
+        self._live_lock = threading.Lock()
 
         self.load_btn = pn.widgets.Button(name='Load video', button_type='primary', width=130)
         self.slider = pn.widgets.FloatSlider(name='Frame time (s)', start=0, end=1, step=0.04, value=0, width=520,
@@ -209,7 +221,7 @@ class ColourPicker(param.Parameterized):
         self.suggest_btn.on_click(lambda _: self._suggest())
         self.prev_btn.on_click(self._prev)
         self.next_btn.on_click(self._next)
-        self.slider.param.watch(self._on_slider, 'value_throttled')
+        self.slider.param.watch(self._on_slider, 'value')
         self.undo_btn.on_click(self._undo)
         self.remove_btn.on_click(self._remove)
         self.clear_btn.on_click(self._clear)
@@ -394,21 +406,62 @@ class ColourPicker(param.Parameterized):
         self._hist_update()
 
     def _on_slider(self, event):
-        if self.frame is None:
+        """The frame follows the slider while it is dragged (see _live_loop)."""
+        if self.frame is None or self.slider.disabled:
             return
+        if self._doc is None:                                   # no server session: read it here
+            try:
+                self.frame = read_frame(self.frame['path'], event.new)
+            except Exception as exc:
+                self._show(f'Could not read that frame: {exc}', 'danger')
+                return
+            self._show('')
+            self._touch()
+            return
+        with self._live_lock:
+            self._live['want'] = event.new
+            if self._live['running']:
+                return
+            self._live['running'] = True
+        threading.Thread(target=self._live_loop, daemon=True).start()
+
+    def _live_loop(self):
+        live = self._live
+        while True:
+            with self._live_lock:
+                t, live['want'] = live['want'], None
+                if t is None:
+                    live['running'] = False
+                    return
+            path = self.frame['path']
+            try:
+                if live['path'] != path or live['cap'] is None:
+                    if live['cap'] is not None:
+                        live['cap'].release()
+                    live['cap'], live['path'] = cv2.VideoCapture(str(path)), path
+                frame = frame_from_capture(live['cap'], path, t)
+            except Exception as exc:
+                self._doc.add_next_tick_callback(partial(self._show, f'Could not read that frame: {exc}', 'danger'))
+                continue
+            live['shown'].clear()
+            self._doc.add_next_tick_callback(partial(self._show_live, frame))
+            live['shown'].wait(timeout=2.0)                     # one frame at a time
+
+    def _show_live(self, frame):
         try:
-            keep = self.frame['path']
-            self.frame = read_frame(keep, event.new)
-        except Exception as exc:
-            self._show(f'Could not read that frame: {exc}', 'danger')
-            return
-        self._show('')
-        self._touch()
+            self.frame = frame
+            self._show('')
+            self._touch()
+        finally:
+            self._live['shown'].set()
 
     # plot ------------------------------------------------------------------------------------
     def _rgb(self, img):
         f = self.frame
-        return hv.RGB(np.flipud(img), bounds=(0, 0, f['width'], f['height']), kdims=['x', 'y'])
+        # hv.RGB draws the array's first row at the top, like the video itself; y points up in the plot, so the pixel
+        # row of a point at height y is height - y (as _on_tap and the click rings use).  No flipud: it turned the
+        # frame upside down, so a click sampled the colour of the mirror-image spot.
+        return hv.RGB(img, bounds=(0, 0, f['width'], f['height']), kdims=['x', 'y'])
 
     def _build_plot(self):
         f = self.frame
