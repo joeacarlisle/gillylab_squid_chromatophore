@@ -27,14 +27,14 @@ set in `Chromas2025.zip` is only 8 image/mask pairs, so a few dozen squid frames
 
 ## Two ways to do it: the Training tab or the command line
 
-Everything in this guide can be done with buttons in the dashboard's **6 Training** tab, or with the commands in
+Everything in this guide can be done with buttons in the dashboard's **7 Training** tab, or with the commands in
 steps 1-5 below. They do the same things and write the same files, so you can mix them: export frames in the tab and
 train on a GPU machine from the command line, for example. The command-line steps stay the reference, and they are what
 you use on a computer without the dashboard.
 
 ### The Training tab
 
-Start the dashboard (`scripts\windows\chromatophore_dashboard.bat`) and open **6 Training**. The page shows where
+Start the dashboard (`scripts\windows\chromatophore_dashboard.bat`) and open **7 Training**. The page shows where
 everything goes, then five numbered sections and a Setup section. Each button runs one job; its output appears in the
 box at the bottom, and only one job runs at a time (**Stop** ends it). The switch **Working on: Training set / Test
 set** at the top says which set sections 1 to 3 work on.
@@ -455,7 +455,7 @@ not been made yet on this laptop.
 
 | File | Environment | Does |
 |---|---|---|
-| `training_view.py` (the **6 Training** tab) | this project | all the steps of this guide with buttons; it runs the tools below |
+| `training_view.py` (the **7 Training** tab) | this project | all the steps of this guide with buttons; it runs the tools below |
 | `chromas_training.py frames / draft / masks / check` | this project | export frames, draft paint layers from a lookup table, convert paint layers to masks, check the pairs |
 | `chromas_score_segmentation.py` | CHROMAS | score lookup tables and networks against hand masks |
 | `chromas train` | CHROMAS | fine-tune or train the network |

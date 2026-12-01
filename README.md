@@ -369,3 +369,21 @@ The dashboard stops responding after a period of inactivity and needs to be refr
 
 Joe Carlisle - joeacarlisle@gmail.com
 
+## Saved parameters
+
+The dashboard saves its parameters as JSON (see `params_store.py`), each with what it describes:
+
+- **Pixels per mm belongs to the original recording**: `processed/recordings/<original video>.json`. Every dataset made
+  from that video (cropped copies, re-runs) uses it, on every tab; a crop keeps the pixel size, and the dashboard finds
+  a copy's original through its record in `processed/video_prep/`. Changing it keeps the earlier values in `history`.
+- **Each tab's current settings per dataset**: `processed/settings/<dataset>/<tab>.json` (Chromatophores, Activation,
+  Customized). Saved as you change them and restored when you choose the dataset again; **Reset to defaults** puts the
+  defaults back (pixels per mm is not reset).
+- **A snapshot with every result**: `processed/exports/<dataset>/<date-time>_<tab>/settings.json` plus a copy of the
+  files, written on every download from the Customized tab and every **Analyse dataset** on the Activation tab. It
+  holds the exact values, the definitions in force (for example how duration is measured), pixels per mm and where it
+  came from, and the code version. Snapshots are never changed afterwards. The Customized tab's table also carries its
+  settings in extra columns, so the numbers stay tied to their settings when the CSV is passed on.
+
+Every file has a `version` field so later versions of the dashboard can read older files.
+

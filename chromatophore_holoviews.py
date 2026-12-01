@@ -391,8 +391,8 @@ TAB_VIEWS = [('1 Video', _LazyTab(video_panel)), ('2 Datasets', datasets_panel(d
              ('3 Chromatophores', _LazyTab(lambda: chromas_panel(dataset_sel))),
              ('4 Activation', _LazyTab(lambda: activation_panel(dataset_sel))),
              ('5 Advanced analytics', _LazyTab(lambda: supplemental_panel(dataset_sel))),
-             ('6 Training', _LazyTab(training_panel)),
-             ('Customized', _LazyTab(lambda: customized_panel(dataset_sel))), ('Signal', signal_page)]
+             ('6 Customized', _LazyTab(lambda: customized_panel(dataset_sel))),
+             ('7 Training', _LazyTab(training_panel)), ('Signal', signal_page)]
 
 BANNER_SYNTHETIC = ('**Prototype.** This video is synthetic (two drawn shapes with known flashing and flickering), so the '
                     'results can be checked against the truth. Real footage will need ROI boxes and tuned thresholds.')
@@ -530,7 +530,7 @@ chromas_side = pn.Column(dataset_sel, dataset_info,
                                           'when it is open.*', width=270))
 
 
-NO_SIDEBAR_TABS = (0, 1, 5)    # Video, Datasets and Training use neither the dataset dropdown nor regions: Video prepares a file, Datasets has its own table, Training its own sets
+NO_SIDEBAR_TABS = (0, 1, 6)    # Video, Datasets and Training use neither the dataset dropdown nor regions: Video prepares a file, Datasets has its own table, Training its own sets
 
 
 def _on_tab(*_):

@@ -67,28 +67,16 @@ def extras_dir(dataset):
 
 
 def px_per_mm(dataset):
-    """Pixels per mm of a dataset's video, 0 if unknown: from calibration.json in its export folder (set on the
-    Chromatophores tab), else from its activation analysis settings.  A crop keeps the pixel size, so a cropped copy has
-    the same value as the original video; a resized copy does not."""
-    if not dataset:
-        return 0.0
-    for p, keys in ((export_dir(dataset) / 'calibration.json', ('px_per_mm',)),
-                    (ca.OUT_DIR / dataset / 'summary.json', ('px_per_mm',))):
-        try:
-            d = json.loads(p.read_text(encoding='utf-8'))
-            v = d.get(keys[0]) or (d.get('settings') or {}).get(keys[0])
-            if v:
-                return float(v)
-        except Exception:
-            continue
-    return 0.0
+    """Pixels per mm for a dataset, 0 if unknown: the value of its original recording (shared by every dataset made
+    from that video), see params_store.px_per_mm."""
+    import params_store as ps
+    return ps.px_per_mm(dataset)[0]
 
 
 def set_px_per_mm(dataset, value):
-    """Store pixels per mm for a dataset (calibration.json in its export folder)."""
-    if dataset and export_dir(dataset).is_dir():
-        (export_dir(dataset) / 'calibration.json').write_text(
-            json.dumps({'px_per_mm': float(value or 0)}, indent=2), encoding='utf-8')
+    """Store pixels per mm for the dataset's original recording (params_store keeps the earlier values)."""
+    import params_store as ps
+    ps.set_px_per_mm(dataset, value)
 
 
 def area_text(px, unit, ppm):

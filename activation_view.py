@@ -24,6 +24,7 @@ import pandas as pd
 import panel as pn
 
 import chromas_activation as ca
+import params_store as ps
 import chromatophore_views as cv
 import replay_view as rv
 import dataset_state
@@ -406,6 +407,25 @@ def activation_panel(dataset_sel):
     reset_sel_btn = pn.widgets.Button(name='Reset to the most active', width=200)
     reset_sel_btn.on_click(lambda _: setattr(cells_sel, 'value', list(cells_sel.options)[:4]))
     seen = {'finished': 0}
+    # saved per dataset (params_store: processed/settings/<dataset>/activation.json); pixels per mm is the recording's
+    act_widgets = {'config': config_sel, 'roi': roi_in, 'onset_z': z_in, 'min_amplitude': amp_in, 'max_lag_s': lag_in,
+                   'coincidence_s': coin_in, 'neighbour_factor': nb_in, 'noise_from': noise_in}
+    act_state = {'loading': False}
+    ppm_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=300)
+
+    def _ppm_note():
+        v, src = ps.px_per_mm(dataset_sel.value)
+        ppm_note.object = (f'*Pixels per mm from {src}; shared by every dataset made from that video.*' if v else
+                           '*Pixels per mm unknown for this video (0): distances stay in pixels.*')
+
+    def _act_save(*_):
+        if not act_state['loading'] and dataset_sel.value:
+            ps.save_settings(dataset_sel.value, 'activation', {k: w.value for k, w in act_widgets.items()})
+
+    def _px_changed(event):
+        if not act_state['loading'] and dataset_sel.value and event.new and float(event.new) > 0:
+            ps.set_px_per_mm(dataset_sel.value, float(event.new), by='Activation tab')
+            _ppm_note()
 
     def _settings():
         roi = [float(v) for v in roi_in.value.replace(',', ' ').split()] if roi_in.value.strip() else []
@@ -418,7 +438,13 @@ def activation_panel(dataset_sel):
 
     def _on_config(*_):
         cfg = ca.load_settings(configs[config_sel.value])
-        px_in.value = float(cfg['px_per_mm'])
+        shared = ps.px_per_mm(dataset_sel.value)[0]          # the recording's value wins over a settings file's
+        was = act_state['loading']
+        act_state['loading'] = True
+        try:
+            px_in.value = float(shared or cfg['px_per_mm'])
+        finally:
+            act_state['loading'] = was
         roi_in.value = ' '.join(str(int(v)) for v in cfg['roi'])
         for w, k in ((z_in, 'onset_z'), (amp_in, 'min_amplitude'), (lag_in, 'max_lag_s'),
                      (coin_in, 'coincidence_s'), (nb_in, 'neighbour_factor')):
@@ -504,6 +530,16 @@ def activation_panel(dataset_sel):
         def run():
             ca.analyse(ds, cfg, log=_log)
             dataset_state.bump(select=ds)
+            try:                                            # a snapshot of the settings and the main results
+                res = _result_dir(ds)
+                files = {n: (res / n).read_text(encoding='utf-8') for n in
+                         ('summary.json', 'events.csv', 'waves.csv', 'chromatophores.csv') if (res / n).exists()}
+                folder = ps.snapshot(ds, 'activation', {k: w.value for k, w in act_widgets.items()} |
+                                     {'px_per_mm': float(px_in.value)}, files,
+                                     {'settings': 'the full analysis settings are in summary.json ("settings")'})
+                _log(f'Settings and results saved in {folder}')
+            except Exception as exc:
+                _log(f'The snapshot could not be saved: {exc}')
             return f'"{ds}" analysed.'
         poller()
         _start(run, f'Analysing {ds}')
@@ -536,13 +572,33 @@ def activation_panel(dataset_sel):
     config_sel.param.watch(_on_config, 'value')
     reset_settings_btn.on_click(_on_config)         # puts back the values of the chosen settings file (or the defaults)
     def _on_dataset(*_):
-        # a dataset with its own examples/<name>/example.toml gets those settings (scale, region) by default
-        key = f'examples/{dataset_sel.value}'
-        if dataset_sel.value and key in configs and config_sel.value != key:
-            config_sel.value = key                 # _on_config fills the fields
+        # the settings saved for this dataset; otherwise a dataset with its own examples/<name>/example.toml gets
+        # those settings (scale, region) by default
+        values, saved = ps.load_settings(dataset_sel.value, 'activation', {k: w.value for k, w in act_widgets.items()})
+        act_state['loading'] = True
+        try:
+            if saved:
+                if values.get('config') in configs:
+                    config_sel.value = values['config']           # _on_config fills the fields from the file ...
+                for k, w in act_widgets.items():                  # ... then the saved values go on top
+                    if k != 'config':
+                        w.value = values[k]
+            else:
+                key = f'examples/{dataset_sel.value}'
+                if dataset_sel.value and key in configs and config_sel.value != key:
+                    config_sel.value = key                        # _on_config fills the fields
+            shared = ps.px_per_mm(dataset_sel.value)[0]
+            if shared:
+                px_in.value = shared
+        finally:
+            act_state['loading'] = False
+        _ppm_note()
         _render()
 
     dataset_sel.param.watch(_on_dataset, 'value')
+    for _w in act_widgets.values():
+        _w.param.watch(_act_save, 'value')
+    px_in.param.watch(_px_changed, 'value')
     if pn.state.curdoc is not None:
         pn.state.onload(lambda: (_poll(), poller() if _job['running'] else None))   # show a job already going
     _on_dataset()
@@ -557,7 +613,7 @@ def activation_panel(dataset_sel):
     form = pn.Column(
         pn.pane.Markdown('### Analyse a CHROMAS dataset'), intro,
         pn.Row(config_sel),
-        pn.Row(px_in, roi_in),
+        pn.Row(px_in, roi_in), ppm_note,
         pn.Row(z_in, noise_in, amp_in, lag_in, coin_in, nb_in),
         settings_help,
         pn.Row(analyse_btn, check_btn, reset_settings_btn), status, log_view, sizing_mode='stretch_width')

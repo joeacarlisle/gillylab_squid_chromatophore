@@ -45,4 +45,5 @@ py-modules = [
     "chromas_training",
     "chromas_score_segmentation",
     "customized_view",
+    "params_store",
 ]

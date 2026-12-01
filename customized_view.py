@@ -24,10 +24,17 @@ Duration
     video); brief dips below it after a first recovery therefore push the end later.
     Duration = end frame - activation frame, in frames (and seconds = frames / frame rate).
 
-Reads the areas from processed/gl_chromas.duckdb (table chromas_areas) through chromas_view, and pixels per mm from the
-dataset's calibration.json (the box on the Chromatophores tab, shared with this one).
+Saved parameters (params_store.py)
+    The tab's settings are saved per dataset as you change them (processed/settings/<dataset>/customized.json) and come
+    back when the dataset is chosen again; "Reset to defaults" puts the defaults back.  Pixels per mm belongs to the
+    original recording and is shared with the other tabs.  Every download also writes a snapshot - the exact settings,
+    the definitions below, pixels per mm and the code version, with a copy of the file - to
+    processed/exports/<dataset>/<date-time>_customized/, and the table carries its settings in extra columns.
+
+Reads the areas from processed/gl_chromas.duckdb (table chromas_areas) through chromas_view.
 """
 import io
+import json
 
 import holoviews as hv
 import numpy as np
@@ -36,6 +43,7 @@ import panel as pn
 
 import chromas_view as chv
 import chromatophore_views as cv
+import params_store as ps
 
 # Colours in the order of the lab's Derivatives figure (Igor Pro style), then more distinct ones.
 RATE_COLOURS = ['#ff0000', '#000000', '#00e000', '#ff40c0', '#ff8040', '#909090', '#ff80c0', '#4040ff', '#408000',
@@ -44,6 +52,19 @@ METHODS = ('Central difference (as the original report)', 'Forward difference (A
 RATE_UNITS = ('mm² per frame', 'mm² per second', 'pixels per frame')
 X_UNITS = ('frames', 'seconds')
 TOP_N = 10
+TAB = 'customized'
+DEFAULTS = {'cells': [], 'rate_unit': RATE_UNITS[0], 'x_unit': X_UNITS[0], 'method': METHODS[0], 'smooth': 1,
+            'markers': True, 'activation_threshold': None, 'retraction_threshold': None}
+DEFINITIONS = {
+    'rate': 'central difference (A[f+1] - A[f-1]) / 2, one-sided at the ends (numpy.gradient; Igor Pro Differentiate); '
+            'forward difference A[f+1] - A[f] when chosen. Areas in mm2 = pixels / (pixels per mm)^2',
+    'activation_frame': 'first frame whose rate is greater than the activation threshold',
+    'end_frame': 'after the activation frame the rate falls below the retraction threshold (negative); the end frame '
+                 'is the frame after the last frame below it, so from the end frame on the rate stays above it to the '
+                 'end of the video',
+    'duration': 'end frame - activation frame (frames); seconds = frames / frame rate',
+    'duration_rule': 'last_recovery',
+}
 
 
 def rates(areas, method=METHODS[0], smooth=1):
@@ -163,7 +184,39 @@ def customized_panel(dataset_sel):
                                       placeholder='e.g. 0.0005 (in the rate units)')
     neg_threshold = pn.widgets.FloatInput(name='Retraction Threshold (negative)', value=None, step=0.0001, width=220,
                                           placeholder='e.g. -0.0005 (in the rate units)')
+    reset_btn = pn.widgets.Button(name='Reset to defaults', width=220)
+    ppm_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=220)
+    saved_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=220)
     state = {'loading': False}
+    widgets = {'rate_unit': rate_unit, 'x_unit': x_unit, 'method': method, 'smooth': smooth, 'markers': markers,
+               'activation_threshold': threshold, 'retraction_threshold': neg_threshold}
+
+    def _values():
+        return {**{k: w.value for k, w in widgets.items()}, 'cells': [int(c) for c in (cells_sel.value or [])]}
+
+    def _apply(values, order):
+        """Put saved (or default) values in the widgets without saving them again."""
+        state['loading'] = True
+        try:
+            for k, w in widgets.items():
+                v = values.get(k, DEFAULTS[k])
+                if k in ('rate_unit', 'x_unit', 'method') and v not in w.options:
+                    v = DEFAULTS[k]
+                w.value = v
+            keep = [c for c in values.get('cells') or [] if c in order]
+            cells_sel.value = keep or order[:TOP_N]
+        finally:
+            state['loading'] = False
+
+    def _save(*_):
+        if not state['loading'] and dataset_sel.value and chv._in_db(dataset_sel.value):
+            ps.save_settings(dataset_sel.value, TAB, _values())
+            saved_note.object = '*Settings saved for this dataset.*'
+
+    def _show_ppm():
+        v, src = ps.px_per_mm(dataset_sel.value)
+        ppm_note.object = (f'*From {src}; shared by every dataset made from that video (a crop keeps the pixel '
+                           'size).*' if v else '*Unknown: type the value for the original video.*')
 
     def _on_dataset(*_):
         ds = dataset_sel.value
@@ -172,19 +225,32 @@ def customized_panel(dataset_sel):
             ppm_in.value = cv.px_per_mm(ds)
         finally:
             state['loading'] = False
+        _show_ppm()
         if not chv._in_db(ds):
             cells_sel.options, cells_sel.value = [], []
             return
         order = _peak_order(ds)
         cells_sel.options = order
-        cells_sel.value = order[:TOP_N]
+        values, saved = ps.load_settings(ds, TAB, DEFAULTS)
+        _apply(values, order)
+        saved_note.object = f'*Settings as saved for this dataset ({saved[:16].replace("T", " ")} UTC).*' if saved else \
+            '*Default settings (none saved for this dataset yet).*'
 
     def _save_ppm(event):
         if not state['loading'] and dataset_sel.value:
             cv.set_px_per_mm(dataset_sel.value, event.new)
+            _show_ppm()
+
+    def _reset(_):
+        _apply(DEFAULTS, list(cells_sel.options))
+        _save()
+        saved_note.object = '*Back to the defaults (saved for this dataset).*'
 
     dataset_sel.param.watch(_on_dataset, 'value')
     ppm_in.param.watch(_save_ppm, 'value')
+    for w in list(widgets.values()) + [cells_sel]:
+        w.param.watch(_save, 'value')
+    reset_btn.on_click(_reset)
     _on_dataset()
 
     def _report(ds, cells, ppm, unit, xu, meth, sm, dots, thr, neg):
@@ -244,28 +310,50 @@ def customized_panel(dataset_sel):
         for col in ('peak expansion rate', 'peak retraction rate'):
             shown[col] = shown[col].map(lambda v: fmt.format(v))
 
+        settings = {'cells': [int(c) for c in cells], 'px_per_mm': ppm, 'rate_unit': unit, 'x_unit': xu,
+                    'method': meth, 'smooth': sm, 'activation_threshold': thr, 'retraction_threshold': neg}
+        extra = {'frame_rate': fps}
+
+        def _snap(name, text):
+            try:
+                ps.snapshot(ds, TAB, settings, {name: text}, DEFINITIONS, extra)
+            except Exception:
+                pass                                       # a failed snapshot must not stop the download
+
         def _csv():
             out = r.copy()
             out.index.name = 'frame'
             out.insert(0, 'time_s', out.index / fps if fps else np.nan)
             out.columns = [str(c) if not isinstance(c, str) else c for c in out.columns]
-            buf = io.StringIO()
-            out.to_csv(buf)
-            buf.seek(0)
-            return buf
+            text = out.to_csv()
+            _snap(f'{ds}_rate_of_area_change_{unit_tag}.csv', text)
+            return io.StringIO(text)
         unit_tag = {'mm² per frame': 'mm2_per_frame', 'mm² per second': 'mm2_per_s', 'pixels per frame': 'px_per_frame'}[unit]
         dl = pn.widgets.FileDownload(callback=_csv, filename=f'{ds}_rate_of_area_change_{unit_tag}.csv',
                                      label='Download the rates (CSV, one column per chromatophore)', button_type='primary',
                                      width=380)
 
         def _table_csv():
-            buf = io.StringIO()
-            table.to_csv(buf, index=False)
-            buf.seek(0)
-            return buf
+            t = table.copy()                               # the settings travel with the table, one column each
+            for k, v in (('dataset', ds), ('rate_unit', unit), ('px_per_mm', ppm or ''), ('derivative', meth),
+                         ('smoothing_frames', sm), ('activation_threshold', '' if thr is None else thr),
+                         ('retraction_threshold', '' if neg is None else neg),
+                         ('duration_rule', DEFINITIONS['duration_rule']), ('code_version', ps.code_version())):
+                t[k] = v
+            text = t.to_csv(index=False)
+            _snap(f'{ds}_activation_{unit_tag}.csv', text)
+            return io.StringIO(text)
+
+        def _settings_json():
+            return io.StringIO(json.dumps(ps.snapshot_record(ds, TAB, settings, DEFINITIONS, extra), indent=2,
+                                          default=str))
         dl_table = pn.widgets.FileDownload(callback=_table_csv, filename=f'{ds}_activation_{unit_tag}.csv',
                                            label='Download the table (CSV)', width=220)
-        dl = pn.Row(dl, dl_table)
+        dl_settings = pn.widgets.FileDownload(callback=_settings_json, filename=f'{ds}_customized_settings.json',
+                                              label='Download the settings (JSON)', width=220)
+        dl = pn.Column(pn.Row(dl, dl_table, dl_settings),
+                       pn.pane.Markdown('*Each download also saves a copy, with the exact settings, in '
+                                        f'`processed/exports/{ds}/`.*'))
         parts = [note] if note else []
         title = ('**Activation (first frame with a rate above ' + f'{thr:g} {unit}' + ')'
                  + (f', end (first frame back above {neg:g} for good, after falling below it) and duration '
@@ -286,7 +374,7 @@ def customized_panel(dataset_sel):
         'pixels per mm (the same box as on the Chromatophores tab: a crop keeps the pixel size, so use the original '
         'video\'s value). Smoothing averages the areas over a few frames first; it lowers and widens the peaks, so '
         'leave it at 1 to match the original figure.', sizing_mode='stretch_width')
-    controls = pn.Column(cells_sel, ppm_in, rate_unit, threshold,
+    controls = pn.Column(cells_sel, ppm_in, ppm_note, rate_unit, threshold,
                          pn.pane.Markdown('*Activation: the first frame whose rate is above this value, in the rate '
                                           'units chosen above (dashed line and rings on the plot).*',
                                           margin=(0, 5, 5, 10), width=220),
@@ -297,7 +385,7 @@ def customized_panel(dataset_sel):
                                           'activation frame.*',
                                           margin=(0, 5, 5, 10), width=220),
                          pn.pane.Markdown('**x axis**', margin=(6, 5, 0, 10)), x_unit,
-                         method, smooth, markers, width=240)
+                         method, smooth, markers, reset_btn, saved_note, width=240)
     return pn.Column(intro,
                      pn.Row(controls, pn.Column(pn.bind(_report, dataset_sel, cells_sel, ppm_in, rate_unit, x_unit,
                                                         method, smooth, markers, threshold, neg_threshold),

@@ -25,6 +25,7 @@ import panel as pn
 import chromas_bridge as cb
 import lookup_picker as lp
 import chromatophore_views as cv
+import params_store as ps
 from replay_view import cell_colour
 import dataset_state
 
@@ -279,7 +280,7 @@ def run_form():
 
     train_card = pn.pane.Markdown(
         'To train a **random forest** or fine-tune the **neural network** on your own painted frames, use the '
-        '**6 Training** tab: its last step puts the trained model in the *Model file* box here and chooses the method.',
+        '**7 Training** tab: its last step puts the trained model in the *Model file* box here and chooses the method.',
         sizing_mode='stretch_width')
 
     def _cards_visibility(*_):
@@ -357,7 +358,7 @@ def run_form():
                          'is CHROMAS as it is, *randomforest, keep small chromatophores* is a **squid-project modification**: '
                          'the same CHROMAS run, but the clean-up after the forest removes only specks under 4 px instead of '
                          'everything narrower than about 5 px, so relaxed chromatophores are kept (recorded with the dataset). The forest and the '
-                         'network are trained in the **6 Training** tab.', sizing_mode='stretch_width'),
+                         'network are trained in the **7 Training** tab.', sizing_mode='stretch_width'),
                      pn.Row(weights_in),
                      picker_card, window_card, train_card,
                      pn.Row(run_btn, job_text, stop_btn, sizing_mode='stretch_width', align='center'), job_bar,
@@ -383,19 +384,52 @@ def chromas_panel(dataset_sel):
     ppm_state = {'loading': False}
     time_units = pn.widgets.RadioButtonGroup(name='Time in', options=list(TIME_UNITS), value=TIME_UNITS[0],
                                              button_type='primary', button_style='outline', width=200)
+    ppm_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=210)
+    area_reset = pn.widgets.Button(name='Reset to defaults', width=200)
+    # the area graph's choices are saved per dataset (params_store: processed/settings/<dataset>/chromatophores.json)
+    area_widgets = {'relative': relative, 'area_unit': units, 'time_unit': time_units}
+    AREA_DEFAULTS = {'relative': False, 'area_unit': cv.AREA_UNITS[0], 'time_unit': TIME_UNITS[0]}
+
+    def _area_apply(values):
+        ppm_state['loading'] = True
+        try:
+            for k, w in area_widgets.items():
+                v = values.get(k, AREA_DEFAULTS[k])
+                w.value = v if (not hasattr(w, 'options') or v in w.options) else AREA_DEFAULTS[k]
+        finally:
+            ppm_state['loading'] = False
+
+    def _area_save(*_):
+        if not ppm_state['loading'] and _in_db(dataset_sel.value):
+            ps.save_settings(dataset_sel.value, 'chromatophores', {k: w.value for k, w in area_widgets.items()})
+
+    def _ppm_note():
+        v, src = ps.px_per_mm(dataset_sel.value)
+        ppm_note.object = (f'*From {src}; shared by every dataset made from that video.*' if v else
+                           '*Unknown: type the value for the original video.*')
 
     def _load_ppm(*_):
-        # the value saved for this dataset (a crop keeps the pixel size, so the original video's value applies)
+        # the value of this dataset's original recording (a crop keeps the pixel size, so the original's value applies)
         ppm_state['loading'] = True
         try:
             ppm_in.value = cv.px_per_mm(dataset_sel.value)
         finally:
             ppm_state['loading'] = False
+        _ppm_note()
+        _area_apply(ps.load_settings(dataset_sel.value, 'chromatophores', AREA_DEFAULTS)[0])
 
     def _save_ppm(event):
         if not ppm_state['loading'] and dataset_sel.value:
             cv.set_px_per_mm(dataset_sel.value, event.new)
+            _ppm_note()
     ppm_in.param.watch(_save_ppm, 'value')
+    for _w in area_widgets.values():
+        _w.param.watch(_area_save, 'value')
+
+    def _area_reset_click(_):
+        _area_apply(AREA_DEFAULTS)
+        _area_save()
+    area_reset.on_click(_area_reset_click)
     # areas in mm² only make sense as absolute areas: choosing mm² turns the relative change off
     units.param.watch(lambda e: setattr(relative, 'value', False) if e.new == cv.AREA_UNITS[1] else None, 'value')
     dataset_sel.param.watch(_load_ppm, 'value')
@@ -555,7 +589,8 @@ def chromas_panel(dataset_sel):
         pn.pane.Markdown('### Map'), _section(cv.map_view, cells_sel, units, ppm_in),
         pn.pane.Markdown('### Chromatophore areas'),
         pn.Row(pn.Column(cells_sel, relative, pn.pane.Markdown('**Area in**', margin=(10, 5, 0, 10)), units, ppm_in,
-                         pn.pane.Markdown('**Time in**', margin=(10, 5, 0, 10)), time_units, width=220),
+                         ppm_note, pn.pane.Markdown('**Time in**', margin=(10, 5, 0, 10)), time_units, area_reset,
+                         width=220),
                pn.Column(pn.bind(_areas, dataset_sel, cells_sel, relative, units, ppm_in, time_units),
                          sizing_mode='stretch_width'),
                sizing_mode='stretch_width'),
