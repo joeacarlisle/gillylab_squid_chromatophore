@@ -26,6 +26,7 @@ import chromas_bridge as cb
 import lookup_picker as lp
 import chromatophore_views as cv
 import params_store as ps
+from ppm_control import PpmControl
 from replay_view import cell_colour
 import dataset_state
 
@@ -379,12 +380,10 @@ def chromas_panel(dataset_sel):
     relative = pn.widgets.Checkbox(name='Relative change (area / median - 1)', value=False)
     units = pn.widgets.RadioButtonGroup(name='Area in', options=list(cv.AREA_UNITS), value=cv.AREA_UNITS[0],
                                         button_type='primary', button_style='outline', width=200)
-    ppm_in = pn.widgets.FloatInput(name='Pixels per mm (of the original video)', value=0.0, start=0.0, step=1.0,
-                                   width=200)
+    ppm = PpmControl(dataset_sel, 'Chromatophores tab', width=200)   # shared with every tab; changed with Set
     ppm_state = {'loading': False}
     time_units = pn.widgets.RadioButtonGroup(name='Time in', options=list(TIME_UNITS), value=TIME_UNITS[0],
                                              button_type='primary', button_style='outline', width=200)
-    ppm_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=210)
     area_reset = pn.widgets.Button(name='Reset to defaults', width=200)
     # the area graph's choices are saved per dataset (params_store: processed/settings/<dataset>/chromatophores.json)
     area_widgets = {'relative': relative, 'area_unit': units, 'time_unit': time_units}
@@ -403,26 +402,8 @@ def chromas_panel(dataset_sel):
         if not ppm_state['loading'] and _in_db(dataset_sel.value):
             ps.save_settings(dataset_sel.value, 'chromatophores', {k: w.value for k, w in area_widgets.items()})
 
-    def _ppm_note():
-        v, src = ps.px_per_mm(dataset_sel.value)
-        ppm_note.object = (f'*From {src}; shared by every dataset made from that video.*' if v else
-                           '*Unknown: type the value for the original video.*')
-
-    def _load_ppm(*_):
-        # the value of this dataset's original recording (a crop keeps the pixel size, so the original's value applies)
-        ppm_state['loading'] = True
-        try:
-            ppm_in.value = cv.px_per_mm(dataset_sel.value)
-        finally:
-            ppm_state['loading'] = False
-        _ppm_note()
+    def _load_area_settings(*_):
         _area_apply(ps.load_settings(dataset_sel.value, 'chromatophores', AREA_DEFAULTS)[0])
-
-    def _save_ppm(event):
-        if not ppm_state['loading'] and dataset_sel.value:
-            cv.set_px_per_mm(dataset_sel.value, event.new)
-            _ppm_note()
-    ppm_in.param.watch(_save_ppm, 'value')
     for _w in area_widgets.values():
         _w.param.watch(_area_save, 'value')
 
@@ -432,8 +413,8 @@ def chromas_panel(dataset_sel):
     area_reset.on_click(_area_reset_click)
     # areas in mm² only make sense as absolute areas: choosing mm² turns the relative change off
     units.param.watch(lambda e: setattr(relative, 'value', False) if e.new == cv.AREA_UNITS[1] else None, 'value')
-    dataset_sel.param.watch(_load_ppm, 'value')
-    _load_ppm()
+    dataset_sel.param.watch(_load_area_settings, 'value')
+    _load_area_settings()
 
     def _on_dataset(*_):
         if not _in_db(dataset_sel.value):
@@ -586,12 +567,12 @@ def chromas_panel(dataset_sel):
 
     view = pn.Column(
         pn.bind(_banner, dataset_sel),
-        pn.pane.Markdown('### Map'), _section(cv.map_view, cells_sel, units, ppm_in),
+        pn.pane.Markdown('### Map'), _section(cv.map_view, cells_sel, units, ppm.param.value),
         pn.pane.Markdown('### Chromatophore areas'),
-        pn.Row(pn.Column(cells_sel, relative, pn.pane.Markdown('**Area in**', margin=(10, 5, 0, 10)), units, ppm_in,
-                         ppm_note, pn.pane.Markdown('**Time in**', margin=(10, 5, 0, 10)), time_units, area_reset,
+        pn.Row(pn.Column(cells_sel, relative, pn.pane.Markdown('**Area in**', margin=(10, 5, 0, 10)), units, ppm.panel(),
+                         pn.pane.Markdown('**Time in**', margin=(10, 5, 0, 10)), time_units, area_reset,
                          width=220),
-               pn.Column(pn.bind(_areas, dataset_sel, cells_sel, relative, units, ppm_in, time_units),
+               pn.Column(pn.bind(_areas, dataset_sel, cells_sel, relative, units, ppm.param.value, time_units),
                          sizing_mode='stretch_width'),
                sizing_mode='stretch_width'),
         _lazy('All chromatophores (heat map)', lambda: pn.bind(_heatmap, dataset_sel)),

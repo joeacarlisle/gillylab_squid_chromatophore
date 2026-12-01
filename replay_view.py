@@ -36,7 +36,7 @@ LINK_FRESH_S = 0.4        # a wave link is drawn bold for this long after it fir
 LINK_HOLD_S = 0.5         # and faint until this long after the last onset of its wave
 # colours of the chromatophores chosen in the trace list (and of their curves in the trace plot)
 CELL_COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#42d4f4', '#f032e6', '#9a6324', '#000075',
-               '#808000']
+               '#808000', '#800000', '#469990', '#bfef45', '#dcbeff', '#ffd8b1', '#a9a9a9']   # 16: one per chosen chromatophore
 
 
 def cell_colour(cells, c):

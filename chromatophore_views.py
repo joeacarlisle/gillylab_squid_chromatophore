@@ -246,9 +246,11 @@ def _territory_labels(path, mtime, width):
     return small, W, H
 
 
-def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0):
-    """Layers that show the chosen chromatophores' areas on the map: each one's territory (the skin it can expand into)
-    filled in the colour of its curve, its outline, and a label with its area at rest and at its peak (pixels)."""
+def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0, numbers=True):
+    """Layers that show the chosen chromatophores' areas on the map: each one's territory (the skin it can expand
+    into) filled and outlined in the colour of its curve.  Hovering over a territory shows its areas at rest and at
+    peak and how much it expands; the map itself shows only the chromatophore's number (when `numbers`, i.e. the map's
+    own numbers are off), next to its dot."""
     from replay_view import cell_colour
     cells = [int(c) for c in (cells or [])]
     p = export_dir(dataset) / 'territories.png'
@@ -257,43 +259,39 @@ def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0):
     small, W, H = _territory_labels(str(p), p.stat().st_mtime, width)
     if small is None:
         return []
-    h, w = small.shape[:2]
-    rgba = np.zeros((h, w, 4), np.uint8)
-    paths, labels = [], []
-    k = W / w                                         # full-frame pixels per shrunk pixel
+    k = W / small.shape[1]                            # full-frame pixels per shrunk pixel
+    unit_lab = 'mm²' if (unit == AREA_UNITS[1] and ppm) else 'px'
+    out, nums = [], []
     for c in cells:
         mask = small == c
         if not mask.any():
             continue
-        colour = cell_colour(cells, c).lstrip('#')
-        rgb = [int(colour[i:i + 2], 16) for i in (0, 2, 4)]
-        rgba[mask] = rgb + [110]                       # about 43 % opaque: the pigment below still shows
+        colour = cell_colour(cells, c)
+        row = m[m['chromatophore'] == c]
+        r = row.iloc[0] if len(row) else None
+        rest, peak = (float(r['rest_px']), float(r['peak_px'])) if r is not None else (np.nan, np.nan)
+        if unit_lab == 'mm²':
+            rest, peak = rest / ppm ** 2, peak / ppm ** 2
+        polys = []
         cs, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in cs:
+            if len(cnt) < 3:
+                continue
             xy = cnt[:, 0, :].astype(float) * k
-            xy = np.vstack([xy, xy[:1]])
-            paths.append({'x': xy[:, 0], 'y': -xy[:, 1], 'colour': '#' + colour})
-        row = m[m['chromatophore'] == c]
-        if len(row):
-            r = row.iloc[0]
-            ys, xs = np.nonzero(mask)
-            cx = float(xs.mean() * k)
-            below = ys.max() * k < 0.9 * H                    # room under the territory, else put the label above it
-            align = 'left' if cx < W / 3 else ('right' if cx > 2 * W / 3 else 'center')
-            labels.append({'x': {'left': float(xs.min() * k), 'right': float(xs.max() * k)}.get(align, cx),
-                           'y': (-float(ys.max() * k) - 0.01 * H) if below else (-float(ys.min() * k) + 0.01 * H),
-                           'colour': '#' + colour, 'align': align, 'base': 'top' if below else 'bottom',
-                           'text': f"#{c}: {area_text(r['rest_px'], unit, ppm)} at rest, "
-                                   f"{area_text(r['peak_px'], unit, ppm)} at peak"})
-    out = [hv.RGB(rgba, bounds=(0, -H, W, 0), kdims=['x_px', 'y_plot'], vdims=['R', 'G', 'B', 'A'])]
-    if paths:
-        for col in dict.fromkeys(p_['colour'] for p_ in paths):           # one layer per colour: Path colours by value
-            out.append(hv.Path([{'x': p_['x'], 'y': p_['y']} for p_ in paths if p_['colour'] == col], ['x', 'y']).opts(
-                color=col, line_width=2.5))
-    for lab_ in labels:                                   # one layer per label: each has its own colour and anchor
-        out.append(hv.Labels(pd.DataFrame([lab_]), ['x', 'y'], ['text']).opts(
-            text_color=lab_['colour'], text_font_size='9pt', text_font_style='bold', text_align=lab_['align'],
-            text_baseline=lab_['base'], background_fill_color='white', background_fill_alpha=0.85))
+            polys.append({'x': xy[:, 0], 'y': -xy[:, 1], 'chromatophore': f'#{c}', 'rest': rest, 'peak': peak,
+                          'expansion': peak / rest if rest else np.nan})
+        if polys:
+            fmt = '{0.[0000]}' if unit_lab == 'mm²' else '{0,0}'
+            out.append(hv.Polygons(polys, ['x', 'y'], ['chromatophore', 'rest', 'peak', 'expansion']).opts(
+                color=colour, fill_alpha=0.43, line_color=colour, line_width=2.5, tools=['hover'],
+                hover_tooltips=[('chromatophore', '@chromatophore'), ('area at rest', f'@rest{fmt} {unit_lab}'),
+                                ('area at peak', f'@peak{fmt} {unit_lab}'), ('expansion (peak / rest)', '@expansion{0.0}x')]))
+        if numbers and r is not None:
+            nums.append({'x': float(r['x_px']), 'y': -float(r['y_px']), 'text': f'#{c}', 'colour': colour})
+    span = float(m['x_px'].max() - m['x_px'].min()) or 1.0
+    for n in nums:                                    # the number only, beside the dot, in the territory's colour
+        out.append(hv.Labels(pd.DataFrame([n]).assign(x=lambda d: d['x'] + span * 0.015), ['x', 'y'], ['text']).opts(
+            text_color=n['colour'], text_font_size='10pt', text_font_style='bold', text_align='left'))
     return out
 
 
@@ -366,8 +364,10 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
         # empty the area graph, so the next clicks start a new comparison
         cells_sel.value = []
     clear_btn.on_click(_clear)
-    show_mm = pn.widgets.Checkbox(name=f'Motion markers ({mm["chromatophore"].nunique() if len(mm) else 0})',
+    show_mm = pn.widgets.Checkbox(name=f'Motion markers and slice coverage '
+                                       f'({mm["chromatophore"].nunique() if len(mm) else 0} markers)',
                                   value=False, disabled=not len(mm))
+    sliced = set(int(c) for c in _read(extras_dir(dataset) / 'slices_summary.csv').get('chromatophore', []))
     method = pn.widgets.Select(name='Groups from', options=group_methods(dataset), width=260)
     numbers = pn.widgets.RadioButtonGroup(name='Chromatophore numbers', options=['Off', 'Selected only', 'All'],
                                           value='Off', button_type='primary', button_style='outline', width=330)
@@ -402,18 +402,19 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
                     _choose(cells_sel, ids)
         sel.add_subscriber(_picked)
         layers = [bg] if (pic and bg is not None) else []
+        title = 'Click chromatophores (or drag a box) to add their areas to the graph below'
+        cover = _coverage_layers(m, mm, sliced, bg) if (show_markers and len(mm)) else None
+        if cover:
+            layers += cover['below']
+            title = cover['title']
         if area:
-            layers += _area_overlay(dataset, m, cells, unit=unit, ppm=ppm)
+            layers += _area_overlay(dataset, m, cells, unit=unit, ppm=ppm, numbers=(nums == 'Off'))
         layers.append(pts)
-        if show_markers and len(mm):
-            mk = m[m['chromatophore'].isin(mm['chromatophore'])]
-            layers.append(hv.Points(mk, ['x_px', 'y_plot'], ['chromatophore']).opts(
-                marker='x', size=14, color='black', line_width=3))
+        if cover:
+            layers += cover['above']
         layers += _number_layers(m, nums, cells)
         ov = hv.Overlay(layers).opts(**_map_size(m, 640), xaxis=None, yaxis=None, active_tools=['tap'],
-                                     hooks=[_keep_proportions],
-                                     title='Click chromatophores (or drag a box) to add their areas to the graph below',
-                                     **_map_frame(m))
+                                     hooks=[_keep_proportions], title=title, **_map_frame(m))
         return wide(ov)
 
     reset_btn = pn.widgets.Button(name='Reset map', button_type='default', width=110)
@@ -434,6 +435,46 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
                                              'to remove it.*', margin=(14, 5, 0, 10))),
                      pn.bind(plot, measure, picture, show_mm, method, numbers, cells_sel, area_on,
                              units if units is not None else AREA_UNITS[0], ppm_in if ppm_in is not None else 0.0))
+
+
+COVER_COLOUR = '#00e5ff'   # the motion-marker triangles on the map
+
+
+def _coverage_layers(m, mm, sliced, bg=None):
+    """What CHROMAS's slice step can reach: the triangles between the motion markers (it slices only chromatophores
+    whose centre lies inside one, and not the markers themselves), the markers as black crosses and the sliced
+    chromatophores ringed in orange.  {'below': layers under the dots, 'above': layers over them, 'title': ...}."""
+    from scipy.spatial import Delaunay
+    mk = m[m['chromatophore'].isin(mm['chromatophore'])]
+    below, share = [], None
+    pts = mk[['x_px', 'y_plot']].to_numpy(float)
+    if len(pts) >= 3:
+        try:
+            tri = Delaunay(pts)
+            polys = [{'x': pts[t, 0], 'y': pts[t, 1]} for t in tri.simplices]
+            edges = [{'x': np.append(pts[t, 0], pts[t[0], 0]), 'y': np.append(pts[t, 1], pts[t[0], 1])}
+                     for t in tri.simplices]
+            # bright cyan fill, and edges drawn twice (a black line under a cyan one) so they stand out on the grey
+            # territory picture and on its yellow outlines
+            below += [hv.Polygons(polys, ['x', 'y']).opts(color=COVER_COLOUR, alpha=0.30, line_alpha=0),
+                      hv.Path(edges, ['x', 'y']).opts(color='black', line_width=5.5, alpha=0.9),
+                      hv.Path(edges, ['x', 'y']).opts(color=COVER_COLOUR, line_width=3)]
+            area = sum(0.5 * abs((pts[b, 0] - pts[a, 0]) * (pts[c, 1] - pts[a, 1]) -
+                                 (pts[c, 0] - pts[a, 0]) * (pts[b, 1] - pts[a, 1])) for a, b, c in tri.simplices)
+            if bg is not None:
+                l, b_, r, t_ = bg.bounds.lbrt()
+                share = 100.0 * area / max((r - l) * (t_ - b_), 1.0)
+        except Exception:                                  # markers in a line: no triangles
+            pass
+    sl = m[m['chromatophore'].isin(list(sliced))]
+    above = [hv.Points(sl, ['x_px', 'y_plot'], ['chromatophore']).opts(
+                 marker='circle', size=22, fill_alpha=0, line_color='#ff6b1a', line_width=3.5, tools=[]),
+             hv.Points(mk, ['x_px', 'y_plot'], ['chromatophore']).opts(marker='x', size=24, color='white', line_width=7),
+             hv.Points(mk, ['x_px', 'y_plot'], ['chromatophore']).opts(marker='x', size=20, color='black', line_width=3.5)]
+    title = (f'{len(mk)} motion markers (x); their triangles (cyan) cover '
+             + (f'{share:.0f}% of the frame' if share is not None else 'part of the frame')
+             + f'; {len(sl)} chromatophores sliced (orange rings) - only those inside a triangle can be')
+    return {'below': below, 'above': above, 'title': title}
 
 
 def _number_layers(m, nums, cells):
@@ -466,7 +507,7 @@ def _number_layers(m, nums, cells):
 
 
 CLICK_MODES = ('Add to graph', 'Show only it')
-MAX_CHOSEN = 10
+MAX_CHOSEN = 16
 
 
 def _add_to(cells_sel, ids):
@@ -485,9 +526,9 @@ def _add_to(cells_sel, ids):
 
 
 def _choose(cells_sel, ids):
-    """Set the chosen chromatophores (only ones the list offers, at most 10)."""
+    """Set the chosen chromatophores (only ones the list offers, at most MAX_CHOSEN)."""
     allowed = set(cells_sel.options if isinstance(cells_sel.options, list) else list(cells_sel.options))
-    ids = [c for c in ids if c in allowed][:10]
+    ids = [c for c in ids if c in allowed][:MAX_CHOSEN]
     if ids:
         cells_sel.value = ids
 
@@ -603,7 +644,7 @@ def groups_view(dataset, cells_sel):
     return pn.Column(method, pn.bind(view, method))
 
 
-MAX_FLOWERS = 12          # flower plots drawn at once in the Slices panel
+MAX_FLOWERS = 16          # flower plots drawn at once in the Slices panel
 
 
 def slices_view(dataset, cells_sel):

@@ -25,6 +25,7 @@ import panel as pn
 
 import chromas_activation as ca
 import params_store as ps
+from ppm_control import PpmControl
 import chromatophore_views as cv
 import replay_view as rv
 import dataset_state
@@ -346,8 +347,7 @@ def activation_panel(dataset_sel):
     defaults = ca.load_settings()
     configs = _configs()
     config_sel = pn.widgets.Select(name='Settings file', options=list(configs), value=NO_CONFIG, width=240)
-    px_in = pn.widgets.FloatInput(name='Pixels per mm (0 = unknown)', value=float(defaults['px_per_mm']), step=1,
-                                  width=180)
+    ppm = PpmControl(dataset_sel, 'Activation tab', width=260, help_text=False)   # shared with every tab; changed with its Set button
     roi_in = pn.widgets.TextInput(name='Region: x y width height (empty = whole frame)', width=300,
                                   value=' '.join(str(int(v)) for v in defaults['roi']))
     z_in = pn.widgets.FloatInput(name='Onset (noise sigmas)', value=float(defaults['onset_z']), step=0.5, width=150)
@@ -362,13 +362,15 @@ def activation_panel(dataset_sel):
     noise_in = pn.widgets.Select(name='Noise measured from', options={'Rest': 'rest', 'All': 'all'},
                                  value=defaults.get('noise_from', 'rest') if defaults.get('noise_from') in ('rest', 'all')
                                  else 'rest', width=170)
+    # what each setting does: written out on the screen
     settings_help = pn.pane.Markdown(
         '**What the settings do**\n\n'
         '- **Settings file**: a saved set of the values below. *(project defaults)* uses `config.defaults.toml`; an '
         '`examples/<name>/example.toml` file sets the scale and region for that example video, and a dataset with its '
         'own examples folder gets it by itself.\n'
-        '- **Pixels per mm**: the scale of the CHROMAS master frame. With it, distances and wave speeds are also given in '
-        'mm and mm/s; 0 = unknown, so they stay in pixels. Nothing else changes.\n'
+        '- **Pixels per mm (of the original video)**: one value per video, shared by every dataset made from it on '
+        'every tab. With it, distances and wave speeds are also given in mm and mm/s; 0 = unknown, so they stay in '
+        'pixels. Type a new value, check what it changes, then press **Set**.\n'
         '- **Region (x y width height)**: only the chromatophores whose centres lie in this box, in master-frame pixels '
         '(the map\'s coordinates), are analysed; the rest are left out. Empty = the whole frame.\n'
         '- **Onset (noise sigmas)**: an event starts when a chromatophore expands faster than this many times its own '
@@ -391,7 +393,8 @@ def activation_panel(dataset_sel):
         'gap are not neighbours. Higher = more, longer-range neighbours.\n\n'
         'A change takes effect when you press **Analyse dataset**; **Reset settings to defaults** puts back the values of '
         'the chosen settings file. **Check the method** runs the analysis on synthetic data with a known answer '
-        '(planted waves, a control with no coupling, a whole-patch flash) and says whether it found it.', sizing_mode='stretch_width')
+        '(planted waves, a control with no coupling, a whole-patch flash) and says whether it found it.',
+        sizing_mode='stretch_width')
     analyse_btn = pn.widgets.Button(name='Analyse dataset', button_type='primary')
     check_btn = pn.widgets.Button(name='Check the method (synthetic data)')
     reset_settings_btn = pn.widgets.Button(name='Reset settings to defaults')
@@ -411,40 +414,27 @@ def activation_panel(dataset_sel):
     act_widgets = {'config': config_sel, 'roi': roi_in, 'onset_z': z_in, 'min_amplitude': amp_in, 'max_lag_s': lag_in,
                    'coincidence_s': coin_in, 'neighbour_factor': nb_in, 'noise_from': noise_in}
     act_state = {'loading': False}
-    ppm_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=300)
-
-    def _ppm_note():
-        v, src = ps.px_per_mm(dataset_sel.value)
-        ppm_note.object = (f'*Pixels per mm from {src}; shared by every dataset made from that video.*' if v else
-                           '*Pixels per mm unknown for this video (0): distances stay in pixels.*')
 
     def _act_save(*_):
         if not act_state['loading'] and dataset_sel.value:
             ps.save_settings(dataset_sel.value, 'activation', {k: w.value for k, w in act_widgets.items()})
 
-    def _px_changed(event):
-        if not act_state['loading'] and dataset_sel.value and event.new and float(event.new) > 0:
-            ps.set_px_per_mm(dataset_sel.value, float(event.new), by='Activation tab')
-            _ppm_note()
-
     def _settings():
         roi = [float(v) for v in roi_in.value.replace(',', ' ').split()] if roi_in.value.strip() else []
         if roi and len(roi) != 4:
             raise ValueError('The region needs four numbers: x y width height.')
-        return ca.load_settings(configs[config_sel.value], px_per_mm=float(px_in.value), roi=roi,
+        return ca.load_settings(configs[config_sel.value], px_per_mm=float(ppm.value), roi=roi,
                                 onset_z=float(z_in.value), min_amplitude=float(amp_in.value),
                                 max_lag_s=float(lag_in.value), coincidence_s=float(coin_in.value),
                                 neighbour_factor=float(nb_in.value), noise_from=noise_in.value)
 
     def _on_config(*_):
         cfg = ca.load_settings(configs[config_sel.value])
-        shared = ps.px_per_mm(dataset_sel.value)[0]          # the recording's value wins over a settings file's
-        was = act_state['loading']
-        act_state['loading'] = True
-        try:
-            px_in.value = float(shared or cfg['px_per_mm'])
-        finally:
-            act_state['loading'] = was
+        # the recording's value wins over a settings file's; a settings file's value is used, not saved, without one
+        if ps.px_per_mm(dataset_sel.value)[0]:
+            ppm.load()
+        elif cfg['px_per_mm']:
+            ppm.use_local(cfg['px_per_mm'], f'settings file {config_sel.value}')
         roi_in.value = ' '.join(str(int(v)) for v in cfg['roi'])
         for w, k in ((z_in, 'onset_z'), (amp_in, 'min_amplitude'), (lag_in, 'max_lag_s'),
                      (coin_in, 'coincidence_s'), (nb_in, 'neighbour_factor')):
@@ -483,7 +473,21 @@ def activation_panel(dataset_sel):
         def lazy(title, make, label):
             return cv.lazy_card(title, lambda: _timed(label, make))
         stale = (res / 'summary.json').stat().st_mtime < (export / 'areas.csv').stat().st_mtime
-        items = ([pn.pane.Alert(
+        # the results were computed with the pixels per mm of their analysis; warn when it has changed since
+        try:
+            summ = json.loads((res / 'summary.json').read_text(encoding='utf-8'))
+            used = float(summ.get('px_per_mm') or (summ.get('settings') or {}).get('px_per_mm') or 0)
+        except Exception:
+            used = None
+        now = ps.px_per_mm(ds)[0]
+        scale_alert = []
+        if used is not None and abs((used or 0) - (now or 0)) > 1e-9:
+            scale_alert = [pn.pane.Alert(
+                ('**These results used ' + (f'{used:.10g} px/mm' if used else 'no pixels per mm (distances in pixels)')
+                 + '; the video\'s value is now ' + (f'{now:.10g} px/mm' if now else 'unknown')
+                 + '.** Distances, wave speeds and other mm figures below are out of date. Press **Analyse dataset** '
+                 'above to update them.'), alert_type='warning', sizing_mode='stretch_width')]
+        items = scale_alert + ([pn.pane.Alert(
             '**These results are older than the data.** The dataset was imported again after it was analysed, and each '
             'CHROMAS run numbers its chromatophores afresh, so the numbers below (and in the lists) may belong to '
             'chromatophores that no longer exist. Press **Analyse dataset** above to refresh them.',
@@ -535,7 +539,7 @@ def activation_panel(dataset_sel):
                 files = {n: (res / n).read_text(encoding='utf-8') for n in
                          ('summary.json', 'events.csv', 'waves.csv', 'chromatophores.csv') if (res / n).exists()}
                 folder = ps.snapshot(ds, 'activation', {k: w.value for k, w in act_widgets.items()} |
-                                     {'px_per_mm': float(px_in.value)}, files,
+                                     {'px_per_mm': float(ppm.value)}, files,
                                      {'settings': 'the full analysis settings are in summary.json ("settings")'})
                 _log(f'Settings and results saved in {folder}')
             except Exception as exc:
@@ -587,18 +591,14 @@ def activation_panel(dataset_sel):
                 key = f'examples/{dataset_sel.value}'
                 if dataset_sel.value and key in configs and config_sel.value != key:
                     config_sel.value = key                        # _on_config fills the fields
-            shared = ps.px_per_mm(dataset_sel.value)[0]
-            if shared:
-                px_in.value = shared
         finally:
             act_state['loading'] = False
-        _ppm_note()
         _render()
 
     dataset_sel.param.watch(_on_dataset, 'value')
     for _w in act_widgets.values():
         _w.param.watch(_act_save, 'value')
-    px_in.param.watch(_px_changed, 'value')
+    ppm.param.watch(lambda e: _render(), 'value')       # the out-of-date warning follows a change made anywhere
     if pn.state.curdoc is not None:
         pn.state.onload(lambda: (_poll(), poller() if _job['running'] else None))   # show a job already going
     _on_dataset()
@@ -613,7 +613,7 @@ def activation_panel(dataset_sel):
     form = pn.Column(
         pn.pane.Markdown('### Analyse a CHROMAS dataset'), intro,
         pn.Row(config_sel),
-        pn.Row(px_in, roi_in), ppm_note,
+        pn.Row(ppm.panel(), roi_in),
         pn.Row(z_in, noise_in, amp_in, lag_in, coin_in, nb_in),
         settings_help,
         pn.Row(analyse_btn, check_btn, reset_settings_btn), status, log_view, sizing_mode='stretch_width')

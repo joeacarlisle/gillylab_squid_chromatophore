@@ -46,4 +46,5 @@ py-modules = [
     "chromas_score_segmentation",
     "customized_view",
     "params_store",
+    "ppm_control",
 ]

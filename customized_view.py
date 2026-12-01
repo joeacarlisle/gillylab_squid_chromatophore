@@ -44,6 +44,7 @@ import panel as pn
 import chromas_view as chv
 import chromatophore_views as cv
 import params_store as ps
+from ppm_control import PpmControl
 
 # Colours in the order of the lab's Derivatives figure (Igor Pro style), then more distinct ones.
 RATE_COLOURS = ['#ff0000', '#000000', '#00e000', '#ff40c0', '#ff8040', '#909090', '#ff80c0', '#4040ff', '#408000',
@@ -171,8 +172,7 @@ def _peak_order(dataset_id):
 def customized_panel(dataset_sel):
     """The Customized tab for the dataset chosen in the sidebar."""
     cells_sel = pn.widgets.MultiSelect(name='Chromatophores (fastest expansion first)', options=[], size=12, width=220)
-    ppm_in = pn.widgets.FloatInput(name='Pixels per mm (of the original video)', value=0.0, start=0.0, step=1.0,
-                                   width=220)
+    ppm = PpmControl(dataset_sel, 'Customized tab')       # shared with every tab; changed only with its Set button
     rate_unit = pn.widgets.Select(name='Rate in', options=list(RATE_UNITS), value=RATE_UNITS[0], width=220)
     x_unit = pn.widgets.RadioButtonGroup(name='x axis', options=list(X_UNITS), value=X_UNITS[0],
                                          button_type='primary', button_style='outline', width=220)
@@ -185,7 +185,6 @@ def customized_panel(dataset_sel):
     neg_threshold = pn.widgets.FloatInput(name='Retraction Threshold (negative)', value=None, step=0.0001, width=220,
                                           placeholder='e.g. -0.0005 (in the rate units)')
     reset_btn = pn.widgets.Button(name='Reset to defaults', width=220)
-    ppm_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=220)
     saved_note = pn.pane.Markdown('', margin=(0, 5, 5, 10), width=220)
     state = {'loading': False}
     widgets = {'rate_unit': rate_unit, 'x_unit': x_unit, 'method': method, 'smooth': smooth, 'markers': markers,
@@ -213,19 +212,9 @@ def customized_panel(dataset_sel):
             ps.save_settings(dataset_sel.value, TAB, _values())
             saved_note.object = '*Settings saved for this dataset.*'
 
-    def _show_ppm():
-        v, src = ps.px_per_mm(dataset_sel.value)
-        ppm_note.object = (f'*From {src}; shared by every dataset made from that video (a crop keeps the pixel '
-                           'size).*' if v else '*Unknown: type the value for the original video.*')
 
     def _on_dataset(*_):
         ds = dataset_sel.value
-        state['loading'] = True
-        try:
-            ppm_in.value = cv.px_per_mm(ds)
-        finally:
-            state['loading'] = False
-        _show_ppm()
         if not chv._in_db(ds):
             cells_sel.options, cells_sel.value = [], []
             return
@@ -236,18 +225,12 @@ def customized_panel(dataset_sel):
         saved_note.object = f'*Settings as saved for this dataset ({saved[:16].replace("T", " ")} UTC).*' if saved else \
             '*Default settings (none saved for this dataset yet).*'
 
-    def _save_ppm(event):
-        if not state['loading'] and dataset_sel.value:
-            cv.set_px_per_mm(dataset_sel.value, event.new)
-            _show_ppm()
-
     def _reset(_):
         _apply(DEFAULTS, list(cells_sel.options))
         _save()
         saved_note.object = '*Back to the defaults (saved for this dataset).*'
 
     dataset_sel.param.watch(_on_dataset, 'value')
-    ppm_in.param.watch(_save_ppm, 'value')
     for w in list(widgets.values()) + [cells_sel]:
         w.param.watch(_save, 'value')
     reset_btn.on_click(_reset)
@@ -374,7 +357,7 @@ def customized_panel(dataset_sel):
         'pixels per mm (the same box as on the Chromatophores tab: a crop keeps the pixel size, so use the original '
         'video\'s value). Smoothing averages the areas over a few frames first; it lowers and widens the peaks, so '
         'leave it at 1 to match the original figure.', sizing_mode='stretch_width')
-    controls = pn.Column(cells_sel, ppm_in, ppm_note, rate_unit, threshold,
+    controls = pn.Column(cells_sel, ppm.panel(), rate_unit, threshold,
                          pn.pane.Markdown('*Activation: the first frame whose rate is above this value, in the rate '
                                           'units chosen above (dashed line and rings on the plot).*',
                                           margin=(0, 5, 5, 10), width=220),
@@ -387,7 +370,7 @@ def customized_panel(dataset_sel):
                          pn.pane.Markdown('**x axis**', margin=(6, 5, 0, 10)), x_unit,
                          method, smooth, markers, reset_btn, saved_note, width=240)
     return pn.Column(intro,
-                     pn.Row(controls, pn.Column(pn.bind(_report, dataset_sel, cells_sel, ppm_in, rate_unit, x_unit,
+                     pn.Row(controls, pn.Column(pn.bind(_report, dataset_sel, cells_sel, ppm.param.value, rate_unit, x_unit,
                                                         method, smooth, markers, threshold, neg_threshold),
                                                 sizing_mode='stretch_width'),
                             sizing_mode='stretch_width'),

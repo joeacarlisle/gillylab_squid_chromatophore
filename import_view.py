@@ -26,6 +26,7 @@ import panel as pn
 import chromas_activation as ca
 import chromas_bridge as cb
 import dataset_state
+import params_store as ps
 import share_datasets as sd
 from chromas_view import run_form
 
@@ -208,6 +209,52 @@ def datasets_panel(dataset_sel=None):
     area_border = pn.widgets.IntInput(name='Border to remove (px)', value=40, start=0, step=5, width=170)
     area_dil = pn.widgets.IntInput(name='Mask widening (default 10)', value=10, start=1, step=5, width=190)
     slice_chunks = pn.widgets.TextInput(name='Chunks for slice and grouping (empty = all)', placeholder='e.g. 0,2', width=200)
+    # motion-marker limits of the slice step (chromas_bridge.SLICE_OPTIONS), saved per dataset
+    slice_labels = {'max_ecc': 'Max. eccentricity (0 = circle)', 'max_area': 'Max. marker area (px)',
+                    'max_cv': 'Max. area variation (CV)', 'zero_proportion': 'Max. share of frames missing',
+                    'zero_consecutive': 'Max. frames missing in a row', 'min_num_motion_markers': 'Min. number of markers',
+                    'area_cutoff': 'Ignore chromatophores above (px)'}
+    slice_defaults = {k: d for k, (_, d, _) in cb.SLICE_OPTIONS.items()}
+    slice_in = {}
+    for _k, (_flag, _d, _help) in cb.SLICE_OPTIONS.items():
+        if isinstance(_d, int):
+            slice_in[_k] = pn.widgets.IntInput(name=slice_labels[_k], value=_d, start=0, step=10 if _d >= 100 else 1,
+                                               width=200)
+        else:
+            slice_in[_k] = pn.widgets.FloatInput(name=slice_labels[_k], value=_d, start=0, step=0.05, width=200)
+    slice_help = pn.pane.Markdown('**What the motion-marker limits do**\n\n' + '\n'.join(
+        f'- **{slice_labels[_k]}**: {_help}' for _k, (_f, _d, _help) in cb.SLICE_OPTIONS.items()),
+        sizing_mode='stretch_width')
+    slice_reset = pn.widgets.Button(name='Reset to CHROMAS defaults', width=210)
+    slice_note = pn.pane.Markdown('', sizing_mode='stretch_width')
+    slice_state = {'loading': False, 'dataset': None}
+
+    def _slice_values():
+        return {k: w.value for k, w in slice_in.items()}
+
+    def _slice_load(*_):
+        # the limits saved for the first ticked dataset (or CHROMAS's defaults)
+        names = [n for n in _selected() if n in state['zarrs']]
+        ds = names[0] if names else None
+        slice_state['dataset'] = ds
+        values, saved = ps.load_settings(ds, 'slice', slice_defaults) if ds else (slice_defaults, None)
+        slice_state['loading'] = True
+        try:
+            for k, w in slice_in.items():
+                w.value = values[k]
+        finally:
+            slice_state['loading'] = False
+        slice_note.object = ((f'*Motion-marker limits saved for **{ds}**.*' if saved else
+                              f'*CHROMAS\'s defaults (nothing saved for **{ds}** yet).*') if ds else
+                             '*Tick a dataset to see or change its limits.*')
+
+    def _slice_save(*_):
+        if not slice_state['loading'] and slice_state['dataset']:
+            ps.save_settings(slice_state['dataset'], 'slice', _slice_values())
+
+    def _slice_reset(_):
+        for k, w in slice_in.items():
+            w.value = slice_defaults[k]
     chunk_info = pn.pane.Markdown('', sizing_mode='stretch_width')
     video_kind = pn.widgets.Select(name='Quality-control video', options=list(cb.VIDEO_KINDS), width=170,
                                    value='segmentation')
@@ -289,6 +336,7 @@ def datasets_panel(dataset_sel=None):
                 _say('Failed: tick one or more datasets that have a CHROMAS result (.zarr) in the table.')
                 return
             zarrs = dict(state['zarrs'])
+            sv = _slice_values()
             try:
                 chunks = cb.parse_chunk_list(slice_chunks.value)
             except ValueError as exc:
@@ -299,8 +347,23 @@ def datasets_panel(dataset_sel=None):
                 for n in todo:
                     if step == 'extras':
                         cb.export_extras(zarrs[n], n, log=_log)
+                    elif step == 'slice':
+                        # each ticked dataset with its own saved limits (the boxes show the first one's)
+                        vals = ps.load_settings(n, 'slice', slice_defaults)[0] if n != slice_state['dataset'] else sv
+                        cb.run_extra_step(zarrs[n], n, step, log=_log, chunks=chunks, slice_values=vals)
+                        try:
+                            ex = cb.EXPORT_DIR / n / 'extras'
+                            files = {f: (ex / f).read_text(encoding='utf-8') for f in
+                                     ('motion_markers.csv', 'slices_summary.csv') if (ex / f).exists()}
+                            files['command.txt'] = 'chromas slice <zarr> -n 1 -t 2 ' + ' '.join(cb.slice_args(vals)) + \
+                                (f' --chunk-selection {chunks}' if chunks else '')
+                            folder = ps.snapshot(n, 'slice', {**vals, 'chunks': chunks}, files,
+                                                 {k: h for k, (_, _, h) in cb.SLICE_OPTIONS.items()})
+                            _log(f'Settings and motion markers saved in {folder}')
+                        except Exception as exc:
+                            _log(f'The snapshot could not be saved: {exc}')
                     else:
-                        cb.run_extra_step(zarrs[n], n, step, log=_log, chunks=chunks if step in ('slice', 'cluster') else '')
+                        cb.run_extra_step(zarrs[n], n, step, log=_log, chunks=chunks if step == 'cluster' else '')
                 dataset_state.bump(select=todo[-1])
                 tab = 'Chromatophores' if step == 'extras' else 'Advanced analytics'
                 return f'{", ".join(todo)}: done. See the {tab} tab.'
@@ -553,6 +616,10 @@ def datasets_panel(dataset_sel=None):
     poller = dataset_state.poll_while_running(_poll, lambda: _job['running'], period=1500)
 
     table.param.watch(_show_chunks, 'selection')
+    table.param.watch(_slice_load, 'selection')
+    for _w in slice_in.values():
+        _w.param.watch(_slice_save, 'value')
+    slice_reset.on_click(_slice_reset)
     refresh_btn.on_click(_refresh)
     untick_btn.on_click(lambda _: setattr(table, 'selection', []))
     import_btn.on_click(_import)
@@ -599,6 +666,18 @@ def datasets_panel(dataset_sel=None):
                          'CHROMAS papers\' own method, `chromas ica` and `chromas analyse cluster ics`, for the '
                          'Advanced analytics tab.', sizing_mode='stretch_width'),
         pn.Row(extras_btn, slice_btn, cluster_btn, units_btn, slice_chunks),
+        pn.pane.Markdown('**Motion markers for the slice step.** CHROMAS follows the skin with *motion markers*: small, '
+                         'steady, round chromatophores that pass every limit below. It slices only chromatophores whose '
+                         'centre lies inside a triangle of markers, so markers spread over the whole frame let it slice '
+                         'more (see the map\'s **Motion markers and slice coverage** on the Chromatophores tab). The '
+                         'shape limit excludes the most: a higher **max. eccentricity** (for example 0.8) admits slightly '
+                         'elongated chromatophores. The limits are saved for the ticked dataset and recorded with each '
+                         'run in `processed/exports/<dataset>/`.', sizing_mode='stretch_width'),
+        pn.Row(*[slice_in[k] for k in ('max_ecc', 'max_area', 'max_cv', 'area_cutoff')]),
+        pn.Row(*[slice_in[k] for k in ('zero_proportion', 'zero_consecutive', 'min_num_motion_markers')],
+               pn.Column(pn.Spacer(height=22), slice_reset)),
+        slice_note,
+        slice_help,
         pn.pane.Markdown('**Measure areas again** runs CHROMAS\'s area step (`chromas area`) with another **minimum territory '
                          'area**, **border** and **mask widening**, then loads the result. CHROMAS leaves out territories under the minimum area '
                          'and within the border of the frame (its defaults are 200 px and 40 px); a smaller minimum measures more, '

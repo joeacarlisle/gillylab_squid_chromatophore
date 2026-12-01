@@ -609,9 +609,34 @@ def parse_chunk_list(text):
     return t
 
 
-def run_extra_step(zarr_path, dataset_id, step, log=print, chunks=''):
+# Motion-marker limits of `chromas slice` (CHROMAS 0.1.1 defaults).  A chromatophore is a motion marker (a fixed point
+# for following the skin) when it passes all of them; the slice step then cuts only chromatophores whose centre lies inside
+# a triangle of motion markers.  Option name, default, what it limits.
+SLICE_OPTIONS = {
+    'max_ecc': ('--max-ecc', 0.6, 'largest eccentricity (shape: 0 = circle); higher admits more elongated markers'),
+    'max_area': ('--max-area', 500, 'largest area a marker may reach (px)'),
+    'max_cv': ('--max-cv', 0.25, 'largest variation of its area over the clip (standard deviation / mean)'),
+    'zero_proportion': ('--zero-proportion', 0.5, 'largest share of frames it may be missing'),
+    'zero_consecutive': ('--zero-consecutive', 10, 'most frames in a row it may be missing'),
+    'min_num_motion_markers': ('--min-num-motion-markers', 4, 'fewest markers for slicing to go ahead'),
+    'area_cutoff': ('--area-cutoff', 10_000, 'chromatophores larger than this (px) are ignored'),
+}
+
+
+def slice_args(values):
+    """`chromas slice` options for the motion-marker limits in `values` ({key of SLICE_OPTIONS: value}); a value equal
+    to CHROMAS's default is still passed, so the command shows exactly what was used."""
+    out = []
+    for key, (flag, default, _) in SLICE_OPTIONS.items():
+        v = values.get(key, default) if values else default
+        out += [flag, str(int(v)) if isinstance(default, int) else f'{float(v):g}']
+    return out
+
+
+def run_extra_step(zarr_path, dataset_id, step, log=print, chunks='', slice_values=None):
     """Run an optional CHROMAS step on a finished dataset, then export the extras again.  `chunks` (slice and grouping steps,
-    e.g. '0,2') limits the step to those chunks: `chromas slice --chunk-selection`, or one `chromas analyse cluster areas -c N` per chunk."""
+    e.g. '0,2') limits the step to those chunks: `chromas slice --chunk-selection`, or one `chromas analyse cluster areas -c N` per chunk.
+    `slice_values` (slice step): the motion-marker limits, see SLICE_OPTIONS."""
     st = settings()
     chunks = parse_chunk_list(chunks)
     bad = check_install(st)
@@ -636,6 +661,8 @@ def run_extra_step(zarr_path, dataset_id, step, log=print, chunks=''):
         commands = [[a.replace('{zarr}', str(zarr_path)) for a in EXTRA_STEPS[step][1]]]
         if chunks and step == 'slice':
             commands[0] += ['--chunk-selection', chunks]
+        if step == 'slice':
+            commands[0] += slice_args(slice_values)
     # chromas prints "Slicing failed!" but still exits with code 0, so the output is watched
     seen = {'cross': False}
 

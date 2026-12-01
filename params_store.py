@@ -22,6 +22,8 @@ Every file has "version" (the layout of the file, SCHEMA_VERSION) so later dashb
 import json
 import os
 import re
+import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -120,6 +122,42 @@ def recording_of(dataset):
     return {'recording': original or video, 'analysed': video, 'copy_crop': crop if original else None}
 
 
+def datasets_of_recording(recording):
+    """The exported datasets whose original video is `recording` (they share its pixels per mm)."""
+    out = []
+    if EXPORT_DIR.is_dir():
+        for d in sorted(p.name for p in EXPORT_DIR.iterdir() if p.is_dir()):
+            rec = recording_of(d)
+            if rec and rec['recording'] == recording:
+                out.append(d)
+    return out
+
+
+# Everything showing pixels per mm subscribes here, so a change made anywhere (any tab, any browser window of this
+# dashboard) reaches every view at once.  Listeners are held weakly: a closed browser session drops out by itself.
+_listeners = []
+_listeners_lock = threading.Lock()
+
+
+def subscribe(method):
+    """Call `method(dataset, recording, value)` after every change of pixels per mm.  `method` must be a bound
+    method (it is held through a weak reference)."""
+    with _listeners_lock:
+        _listeners.append(weakref.WeakMethod(method))
+
+
+def _notify(dataset, recording, value):
+    with _listeners_lock:
+        alive = [r for r in _listeners if r() is not None]
+        _listeners[:] = alive
+        calls = [r() for r in alive]
+    for fn in calls:
+        try:
+            fn(dataset, recording, value)
+        except Exception:
+            pass                                       # one broken view must not stop the others
+
+
 def _recording_file(recording):
     return RECORDINGS_DIR / (_safe(recording) + '.json')
 
@@ -154,6 +192,7 @@ def set_px_per_mm(dataset, value, by='dashboard'):
         if dataset and (EXPORT_DIR / str(dataset)).is_dir():
             _write(EXPORT_DIR / str(dataset) / 'calibration.json',
                    {'version': SCHEMA_VERSION, 'px_per_mm': value, 'set_utc': now_utc()})
+            _notify(dataset, None, value)
         return
     path = _recording_file(rec['recording'])
     old = _read(path) or {}
@@ -167,6 +206,7 @@ def set_px_per_mm(dataset, value, by='dashboard'):
                   'note': 'Pixels per mm of the original video. Crops keep the pixel size, so every cropped copy and '
                           'every CHROMAS dataset made from this video uses this value.',
                   'history': history})
+    _notify(dataset, rec['recording'], value)
 
 
 # ── 2. current settings of a tab ────────────────────────────────────────────────

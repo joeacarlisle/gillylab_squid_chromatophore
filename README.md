@@ -376,6 +376,10 @@ The dashboard saves its parameters as JSON (see `params_store.py`), each with wh
 - **Pixels per mm belongs to the original recording**: `processed/recordings/<original video>.json`. Every dataset made
   from that video (cropped copies, re-runs) uses it, on every tab; a crop keeps the pixel size, and the dashboard finds
   a copy's original through its record in `processed/video_prep/`. Changing it keeps the earlier values in `history`.
+  A change is deliberate: typing a value only proposes it, with the old and new value and the datasets that share the
+  video, and nothing changes until **Set** is pressed. Every open tab (and every other browser window of the dashboard)
+  then shows the new value at once, and Activation results analysed with another value say so until analysed again
+  (`ppm_control.py`).
 - **Each tab's current settings per dataset**: `processed/settings/<dataset>/<tab>.json` (Chromatophores, Activation,
   Customized). Saved as you change them and restored when you choose the dataset again; **Reset to defaults** puts the
   defaults back (pixels per mm is not reset).
