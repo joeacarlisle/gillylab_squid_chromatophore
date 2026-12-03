@@ -36,7 +36,7 @@ from activation_view import activation_panel  # noqa: E402  (Activation tab: eve
 from supplemental_view import supplemental_panel  # noqa: E402  (Supplemental tab: reports modelled on the CHROMAS paper figures)
 from import_view import datasets_panel  # noqa: E402  (Datasets tab: run CHROMAS, import its results)
 from video_view import video_panel  # noqa: E402  (Video tab: ffmpeg / ffprobe steps to prepare a video)
-from customized_view import customized_panel  # noqa: E402  (Customized tab: the lab's own reports, e.g. rate of area change)
+from customized_view import customized_panel  # noqa: E402  (Advanced Analytics tab: the lab's own reports, e.g. rate of area change)
 from training_view import training_panel  # noqa: E402  (Training tab: train a random forest or the network on painted frames)
 DB_PATH = BASE_DIR / 'processed' / 'gl_chromatophore.duckdb'
 VIDEO_DIR = BASE_DIR / 'videos'
@@ -390,8 +390,8 @@ FIRST_TAB = 1                   # Datasets: built with the page; the others when
 TAB_VIEWS = [('1 Video', _LazyTab(video_panel)), ('2 Datasets', datasets_panel(dataset_sel)),
              ('3 Chromatophores', _LazyTab(lambda: chromas_panel(dataset_sel))),
              ('4 Activation', _LazyTab(lambda: activation_panel(dataset_sel))),
-             ('5 Advanced analytics', _LazyTab(lambda: supplemental_panel(dataset_sel))),
-             ('6 Customized', _LazyTab(lambda: customized_panel(dataset_sel))),
+             ('5 CHROMAS Reports', _LazyTab(lambda: supplemental_panel(dataset_sel))),
+             ('6 Advanced Analytics', _LazyTab(lambda: customized_panel(dataset_sel))),
              ('7 Training', _LazyTab(training_panel)), ('Signal', signal_page)]
 
 BANNER_SYNTHETIC = ('**Prototype.** This video is synthetic (two drawn shapes with known flashing and flickering), so the '
@@ -413,7 +413,7 @@ top = pn.Column(pn.Row(pn.Column(video_pane, time_slider, width=660),
                 pn.pane.Markdown('### Summary'), summary, sizing_mode='stretch_width')
 
 # The video, the ROI boxes, the summary and the sidebar controls belong to the Signal tab;
-# they are hidden while a CHROMAS tab (Video, Datasets, Chromatophores, Activation, Advanced analytics, Training) is open, which show the dataset choice.
+# they are hidden while a CHROMAS tab (Video, Datasets, Chromatophores, Activation, CHROMAS Reports, Advanced Analytics, Training) is open, which show the dataset choice.
 CHROMAS_TABS = (0, 1, 2, 3, 4, 5, 6)
 # The Signal tab: video, ROI boxes and summary on top, then the sections.  The tab bar is at the top of the page.
 # One flat Column: with the video and summary in a nested Column, Bokeh 3.9 drew the responsive plots below them
@@ -548,6 +548,7 @@ _on_tab()
 
 # No web fonts: the Fast design asks fonts.googleapis.com for Open Sans, and the page waits for it before it shows.
 # Without internet that is a ~25 s wait on every load.  Use the computer's own fonts instead.
+import job_header  # noqa: E402
 from panel.theme.fast import Fast  # noqa: E402
 Fast._resources = {**Fast._resources, 'font': {}}
 
@@ -556,5 +557,6 @@ dashboard = pn.template.FastListTemplate(
     font='"Segoe UI", "Open Sans", Arial, sans-serif', font_url='',
     sidebar=[flashing_side, chromas_side],
     main=[tabs],
+    header=[job_header.header_pane()],          # "job running" line, seen from any tab and scroll position
     accent_base_color='#d62728', header_background='#1a1a1a')
 dashboard.servable()

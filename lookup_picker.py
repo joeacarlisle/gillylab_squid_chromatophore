@@ -32,6 +32,7 @@ hv.extension('bokeh')            # also loaded by the dashboard; repeating it is
 
 SHOW_WIDTH = 960               # frames are shown at most this wide; the colours are read from the full-size frame
 KINDS = ('Background', 'Chromatophore')
+PLOT_MAX_WIDTH = 1200        # px for the pair of pictures on the page (full screen uses the whole screen)
 VIEWS = ('Chromatophores (class > 0)', 'Class 0 outline (as CHROMAS shows it)', 'Segmented')
 EDGE_COLOUR = {'Background': '#1b9e77', 'Chromatophore': '#e7298a'}
 
@@ -215,7 +216,7 @@ class ColourPicker(param.Parameterized):
         self.stats = pn.pane.Markdown('', width=640)
         self.run_btn = pn.widgets.Button(name='Use these colours and run CHROMAS', button_type='primary', disabled=True,
                                          width=300)
-        self.plot = pn.Column(pn.pane.Markdown('*Choose or type the video in the Video box above, then press **Load video**.*'))
+        self.plot = pn.Column(pn.pane.Markdown('*Choose or type the video in the Video box above, then press **Load video**.*'), sizing_mode='stretch_width')
 
         self.load_btn.on_click(self._load)
         self.suggest_btn.on_click(lambda _: self._suggest())
@@ -231,15 +232,20 @@ class ColourPicker(param.Parameterized):
 
         self.panel = pn.Column(
             pn.pane.Markdown(
-                '**Click the colours yourself, check the preview, then run.** Press **Load video**, then click on the frame on '
-                'the left. Or press **Suggest colours** (it replaces your clicks): the frame\'s colours are sorted into '
-                'groups; the biggest group is the background, groups close to it (glare, haze, a halo) are more '
-                'background, and the rest are chromatophore. The picture on the right shows the result. Correct it by '
-                'clicking on the frame on the left: mark **Background** wherever chromatophore '
-                'colour has spread into the background, and **Chromatophore** on any pigment that is missing, in its dark '
-                'centre, not its soft edge. More **Colour groups** finds finer colours; a higher **Background tolerance** '
-                'counts more of the groups as background. Move the slider to check other frames before you run: the table '
-                'is made from the colours, wherever they were clicked.', sizing_mode='stretch_width'),
+                '**Click the colours yourself, check the preview, then run.**\n\n'
+                '1. Press **Load video**.\n'
+                '2. Either click on the frame on the left (**Background** first, then **Chromatophore**), or press '
+                '**Suggest colours** (it replaces your clicks): the frame\'s colours are sorted into groups; the biggest '
+                'group is the background, groups close to it (glare, haze, a halo) are more background, and the rest '
+                'are chromatophore.\n'
+                '3. Check the picture on the right, which shows the result. Correct it by clicking on the frame on the '
+                'left:\n'
+                '    - **Background** wherever chromatophore colour has spread into the background;\n'
+                '    - **Chromatophore** on any pigment that is missing, in its dark centre, not its soft edge.\n'
+                '4. Move the slider to check other frames before you run: the table is made from the colours, wherever '
+                'they were clicked.\n\n'
+                '**Suggest colours settings:** more **Colour groups** finds finer colours; a higher **Background '
+                'tolerance** counts more of the groups as background.', sizing_mode='stretch_width', max_width=900),
             pn.Row(self.load_btn, self.slider),
             pn.Row(self.suggest_btn, self.groups, self.tolerance),
             pn.Row(self.prev_btn, self.next_btn, self.hist_label),
@@ -465,10 +471,13 @@ class ColourPicker(param.Parameterized):
 
     def _build_plot(self):
         f = self.frame
-        w = 560
-        h = max(int(round(w * f['height'] / f['width'])), 120)
-        pane_opts = dict(width=w, height=h, xaxis=None, yaxis=None, active_tools=['wheel_zoom'],
-                         tools=['wheel_zoom', 'pan', 'reset'], toolbar='above')
+        # the two pictures stretch to the width they get, at a FIXED height on the page (data_aspect keeps the frame's
+        # shape by widening the view, not by changing the height).  Height must not follow width: on some window
+        # sizes that fed back through the page's scrollbar and froze the browser.  The toolbar's full-screen button
+        # makes them fill the screen.
+        pane_opts = dict(responsive=True, data_aspect=1, min_width=280, xaxis=None, yaxis=None,
+                         active_tools=['wheel_zoom'], tools=['wheel_zoom', 'pan', 'reset'], toolbar='above')
+        plot_height = int(min(max(PLOT_MAX_WIDTH / 2 * f['height'] / max(f['width'], 1), 220), 560)) + 40
         stream = hv.streams.Params(self, ['version'])
 
         def left(version):
@@ -501,7 +510,9 @@ class ColourPicker(param.Parameterized):
         self._tap = hv.streams.Tap(source=left_map)
         self._tap.add_subscriber(self._on_tap)
         layout = (left_map * hv.DynamicMap(marks, streams=[stream])) + hv.DynamicMap(right, streams=[stream])
-        self.plot[:] = [pn.pane.HoloViews(layout.opts(shared_axes=True), linked_axes=True)]
+        self.plot[:] = [pn.Column(pn.pane.HoloViews(layout.opts(shared_axes=True), linked_axes=True,
+                                                    sizing_mode='stretch_width', height=plot_height),
+                                  sizing_mode='stretch_width', max_width=PLOT_MAX_WIDTH)]
 
     # run -------------------------------------------------------------------------------------
     def _run(self, _):

@@ -29,6 +29,9 @@ import dataset_state
 import params_store as ps
 import share_datasets as sd
 from chromas_view import run_form
+from ppm_control import PpmControl
+import section_card as sc
+import territory_suggest as tsug
 
 pn.extension('tabulator')
 
@@ -201,14 +204,57 @@ def datasets_panel(dataset_sel=None):
     method_sel = pn.widgets.Select(name='Segmentation method used (recorded with the data)',
                                    options=[METHOD_KEEP] + list(cb.METHODS), value=METHOD_KEEP, width=300)
     extras_btn = pn.widgets.Button(name='Export quality checks', disabled=bool(problems))
-    slice_btn = pn.widgets.Button(name='Run slice step', disabled=bool(problems))
+    slice_btn = pn.widgets.Button(name='Run slice step', button_type='primary', disabled=bool(problems))
     cluster_btn = pn.widgets.Button(name='Run CHROMAS grouping', disabled=bool(problems))
     units_btn = pn.widgets.Button(name='Run motor-unit analysis', disabled=bool(problems))
-    area_btn = pn.widgets.Button(name='Measure areas again', disabled=bool(problems))
-    area_min = pn.widgets.IntInput(name='Minimum territory area (px)', value=200, start=1, step=10, width=190)
-    area_border = pn.widgets.IntInput(name='Border to remove (px)', value=40, start=0, step=5, width=170)
-    area_dil = pn.widgets.IntInput(name='Mask widening (default 10)', value=10, start=1, step=5, width=190)
-    slice_chunks = pn.widgets.TextInput(name='Chunks for slice and grouping (empty = all)', placeholder='e.g. 0,2', width=200)
+    area_btn = pn.widgets.Button(name='Measure areas again', button_type='primary', disabled=bool(problems))
+    AREA_DEFAULTS = dict(st['area'])            # project defaults (config.defaults.toml); a video's saved values win
+    area_min = pn.widgets.IntInput(name=f'Minimum territory area (px; default {AREA_DEFAULTS["min_territory_area"]})',
+                                   value=AREA_DEFAULTS['min_territory_area'], start=1, step=10, width=230)
+    area_border = pn.widgets.IntInput(name=f'Border to remove (px; default {AREA_DEFAULTS["border"]})',
+                                      value=AREA_DEFAULTS['border'], start=0, step=5, width=200)
+    area_dil = pn.widgets.IntInput(name=f'Mask widening (passes; default {AREA_DEFAULTS["mask_widening"]})',
+                                   value=AREA_DEFAULTS['mask_widening'], start=1, step=1, width=210)
+    area_note = pn.pane.Markdown('', sizing_mode='stretch_width', max_width=sc.HELP_WIDTH, margin=(0, 10))
+    # Suggest: a minimum territory area worked out from the ticked dataset's own territories and pigment
+    suggest_btn = pn.widgets.Button(name='Suggest a minimum', width=160)
+    suggest_out = pn.pane.Markdown('', sizing_mode='stretch_width', max_width=sc.HELP_WIDTH, margin=(0, 10))
+
+    def _suggest(_):
+        names = [n for n in _selected() if (ps.EXPORT_DIR / str(n) / 'centroids.csv').exists()]
+        if not names:
+            suggest_out.object = '*Tick a dataset in the table (card 2) first.*'
+            return
+        try:
+            value, text, rows = tsug.suggest_min_area(ps.EXPORT_DIR / names[0], current=int(area_min.value))
+        except Exception as exc:
+            suggest_out.object = f'*No suggestion for {names[0]}: {exc}*'
+            return
+        area_min.value = int(value)
+        table = ['| minimum (px) | left out | of them holding pigment | kept |', '|---:|---:|---:|---:|']
+        table += [f"| {'**' if r['minimum'] == value else ''}{r['minimum']:,}{'**' if r['minimum'] == value else ''} | "
+                  f"{r['left out']} | {r['of them holding pigment']} | {r['kept']} |" for r in rows]
+        suggest_out.object = (f'*For **{names[0]}**, from its current territories (filled in above; press **Measure '
+                              f'areas again** to use it):*\n\n' + text + '\n\n' + '\n'.join(table))
+    suggest_btn.on_click(_suggest)
+
+    def _area_load(*_):
+        # the area settings saved for the first ticked dataset's video (else CHROMAS's defaults)
+        names = _selected()
+        rec = ps.recording_of(names[0]) if names else None
+        saved = ps.run_settings(rec['recording'])[0] if rec else {}
+        vals = {k: saved.get(k, d) for k, d in AREA_DEFAULTS.items()}
+        area_min.value, area_border.value, area_dil.value = (int(vals['min_territory_area']), int(vals['border']),
+                                                             int(vals['mask_widening']))
+        if not names:
+            area_note.object = ''
+        elif any(k in saved for k in AREA_DEFAULTS):
+            area_note.object = f'*Saved for **{rec["recording"]}**, filled in (change them if needed).*'
+        else:
+            area_note.object = ('*Project defaults (nothing saved for this video yet; the values you use here are '
+                                'kept for it).*')
+    slice_chunks = pn.widgets.TextInput(name='Chunk numbers for slice and grouping (empty = all)',
+                                   placeholder='chunks 0 and 2: type 0,2', width=260)
     # motion-marker limits of the slice step (chromas_bridge.SLICE_OPTIONS), saved per dataset
     slice_labels = {'max_ecc': 'Max. eccentricity (0 = circle)', 'max_area': 'Max. marker area (px)',
                     'max_cv': 'Max. area variation (CV)', 'zero_proportion': 'Max. share of frames missing',
@@ -225,6 +271,10 @@ def datasets_panel(dataset_sel=None):
     slice_help = pn.pane.Markdown('**What the motion-marker limits do**\n\n' + '\n'.join(
         f'- **{slice_labels[_k]}**: {_help}' for _k, (_f, _d, _help) in cb.SLICE_OPTIONS.items()),
         sizing_mode='stretch_width')
+    # pixels per mm: entered only here (the other tabs show it read-only); one value per original video
+    # one value per ORIGINAL video: choose the video (also one with no dataset yet, e.g. a new recording)
+    ppm_ds = pn.widgets.Select(name='Original video', options={}, width=420)
+    ppm = PpmControl(ppm_ds, 'Datasets tab', width=320, help_text=False, by_recording=True)   # the card explains it
     slice_reset = pn.widgets.Button(name='Reset to CHROMAS defaults', width=210)
     slice_note = pn.pane.Markdown('', sizing_mode='stretch_width')
     slice_state = {'loading': False, 'dataset': None}
@@ -260,7 +310,7 @@ def datasets_panel(dataset_sel=None):
                                    value='segmentation')
     video_chunk = pn.widgets.IntInput(name='Chunk', value=0, start=0, width=70)
     video_secs = pn.widgets.IntInput(name='Seconds (0 = whole chunk)', value=20, start=0, width=170)
-    video_btn = pn.widgets.Button(name='Make video', disabled=bool(problems))
+    video_btn = pn.widgets.Button(name='Make video', button_type='primary', disabled=bool(problems))
     import_btn = pn.widgets.Button(name='Import from CHROMAS (.zarr)', button_type='primary',
                                    disabled=bool(problems))
     load_btn = pn.widgets.Button(name='Load exported results')
@@ -295,6 +345,7 @@ def datasets_panel(dataset_sel=None):
         table.value = df
         table.selection = []
         _show_chunks()
+        _ppm_options()
 
     def _show_chunks(*_):
         # the chunks of the first ticked dataset with a result, and which ones the slice step can take together
@@ -314,6 +365,29 @@ def datasets_panel(dataset_sel=None):
         else:
             note = f'**{names[0]}**: every chunk has the same number of chromatophores, so leave the Chunks box empty.'
         chunk_info.object = note + '\n\n' + '\n'.join(lines)
+
+    def _ppm_options(*_):
+        # every original video: those in the CHROMAS data folder (copies map to their original), those with a value
+        # and those of the datasets; labelled with their value and how many datasets use it
+        recs = ps.known_recordings(cb.source_video_names(st))
+        opts = {}
+        for r in recs:
+            v = ps.px_per_mm_of_recording(r)[0]
+            n = len(ps.datasets_of_recording(r))
+            opts[f'{r}  ({f"{v:.10g} px/mm" if v else "no value yet"}; {n} dataset{"s" if n != 1 else ""})'] = r
+        cur = ps.recording_of(dataset_sel.value) if dataset_sel is not None and dataset_sel.value else None
+        keep = (ppm_ds.value if ppm_ds.value in recs else
+                cur['recording'] if cur and cur['recording'] in recs else (recs[0] if recs else None))
+        ppm_ds.options = opts
+        ppm_ds.value = keep
+
+    def _ppm_follow_tick(*_):
+        # ticking a dataset chooses its original video here
+        for n in _selected():
+            rec = ps.recording_of(n)
+            if rec and rec['recording'] in ppm_ds.options.values():
+                ppm_ds.value = rec['recording']
+                return
 
     def _selected():
         df = table.value
@@ -365,7 +439,7 @@ def datasets_panel(dataset_sel=None):
                     else:
                         cb.run_extra_step(zarrs[n], n, step, log=_log, chunks=chunks if step == 'cluster' else '')
                 dataset_state.bump(select=todo[-1])
-                tab = 'Chromatophores' if step == 'extras' else 'Advanced analytics'
+                tab = 'Chromatophores' if step == 'extras' else 'CHROMAS Reports'
                 return f'{", ".join(todo)}: done. See the {tab} tab.'
             label = {'extras': 'Exporting quality checks', 'slice': 'Running the slice step (can take a while)',
                      'cluster': 'Running CHROMAS grouping',
@@ -375,12 +449,17 @@ def datasets_panel(dataset_sel=None):
         return handler
 
     def _remeasure(_):
-        # the area step again on the ticked datasets, with another minimum territory size, border and mask widening (CHROMAS defaults: 200, 40 and 10)
+        # the area step again on the ticked datasets, with another minimum territory size, border and mask widening (project defaults 200, 20 and 20; a video's saved values win)
         todo = [n for n in _selected() if n in state['zarrs']]
         if not todo:
             _say('Failed: tick one or more datasets that have a CHROMAS result (.zarr) in the table.')
             return
         zarrs, mn, bd, dl = dict(state['zarrs']), int(area_min.value), int(area_border.value), int(area_dil.value)
+        for n in todo:                       # keep these for the video (also used by its next CHROMAS run)
+            rec = ps.recording_of(n)
+            if rec:
+                ps.save_run_settings(rec['recording'], {'min_territory_area': mn, 'border': bd, 'mask_widening': dl},
+                                     by='Measure areas again')
 
         def run():
             for n in todo:
@@ -461,7 +540,7 @@ def datasets_panel(dataset_sel=None):
         _start(run, f'Packing {", ".join(todo)} as CSV')
 
     def _close_confirm(*_):
-        pend.update(kind=None, names=[])
+        pend.update(kind=None, names=[], switch_to=None)
         confirm_box.visible = False
         typed_in.value = ''
         lookup_chk.value = False
@@ -472,9 +551,13 @@ def datasets_panel(dataset_sel=None):
         used = [n for n in names if n == cur]
         if not used:
             return '', ''
-        if len(list(dataset_sel.options)) > 1:
-            return (f'Failed: {", ".join(used)} is the dataset chosen in the sidebar, so the other tabs are showing it. '
-                    'Choose a different dataset in the sidebar first, then delete this one.'), ''
+        others = [o for o in (dataset_sel.options.values() if isinstance(dataset_sel.options, dict)
+                              else dataset_sel.options) if o not in names]
+        if others:
+            # the other tabs are showing it: they switch to another dataset when the removal is confirmed
+            pend['switch_to'] = others[0]
+            return '', (f'  \n**{used[0]} is the dataset the other tabs are showing; they will switch to '
+                        f'{others[0]}.**')
         return '', (f'  \n**{used[0]} is open in the sidebar and is the only dataset. Reload the page (F5) after it is '
                     'gone.**')
 
@@ -483,6 +566,7 @@ def datasets_panel(dataset_sel=None):
         if not names:
             _say('Failed: tick one or more datasets in the table.')
             return
+        pend['switch_to'] = None
         refusal, use_note = _open_in_sidebar(names)
         if refusal:
             _say(refusal)
@@ -501,7 +585,7 @@ def datasets_panel(dataset_sel=None):
             lines.append(f'- **{n}**: removes {what or "nothing (already gone)"}. {kept}')
         confirm_text.object = ('**Remove from the dashboard?**  \n' + '\n'.join(lines) +
                                '  \nVideos, lookup tables and CHROMAS results are not touched unless you tick the box.' + use_note)
-        pend.update(kind='remove', names=names)
+        pend.update(kind='remove', names=names)       # (switch_to set above when needed)
         lookup_chk.visible, typed_in.visible = True, False
         confirm_btn.name = 'Yes, remove from dashboard'
         confirm_box.visible = True
@@ -515,10 +599,7 @@ def datasets_panel(dataset_sel=None):
         if n not in state['zarrs']:
             _say(f'Failed: {n} has no CHROMAS result (.zarr) in the list.')
             return
-        refusal, use_note = _open_in_sidebar(names)
-        if refusal:
-            _say(refusal)
-            return
+        use_note = ''                    # the other tabs read the exported files, not the .zarr: nothing to switch
         z = state['zarrs'][n]
         files, size = cb._tree_size(z)
         confirm_text.object = (
@@ -556,7 +637,10 @@ def datasets_panel(dataset_sel=None):
                 dataset_state.bump()
                 return f'removed {", ".join(names)} from the dashboard (CHROMAS results kept).'
             label = f'Removing {", ".join(names)} from the dashboard'
+        switch_to = pend.get('switch_to') if kind == 'remove' else None
         _close_confirm()
+        if switch_to and dataset_sel is not None:
+            dataset_sel.value = switch_to             # the other tabs leave the dataset before it goes
         poller()
         _start(run, label)
 
@@ -567,6 +651,39 @@ def datasets_panel(dataset_sel=None):
             _job['stopping'] = True
         cb.request_stop()
         _poll()
+
+    # each card shows the messages of its own buttons next to them (the status line at the top of the tab is out of
+    # sight when you are down at card 8)
+    card_msgs = {c: pn.pane.Alert('', alert_type='info', visible=False, sizing_mode='stretch_width', max_width=sc.HELP_WIDTH)
+                 for c in (2, 4, 5, 6, 7, 8)}
+    msg_where = {'card': None}
+    # the progress of a job (bar, clock, Stop) is shown in the card whose button started it.  Each card has its OWN
+    # progress widgets, fixed in place and only shown or hidden: moving one set of widgets between cards (an earlier
+    # version) could leave a closed card drawn empty when opened
+    card_jobs = {}
+    for _c in card_msgs:
+        _t = pn.pane.Markdown('', visible=False, sizing_mode='stretch_width')
+        _s = pn.widgets.Button(name='Stop', button_type='danger', visible=False, width=90)
+        _b = pn.indicators.Progress(name='job', active=False, value=None, bar_color='primary', visible=False,
+                                    sizing_mode='stretch_width', height=18)
+        card_jobs[_c] = (_t, _s, _b)
+    card_slots = {c: pn.Column(pn.Row(card_jobs[c][0], card_jobs[c][1], sizing_mode='stretch_width', align='center'),
+                               card_jobs[c][2], card_msgs[c], sizing_mode='stretch_width', margin=0)
+                  for c in card_msgs}
+
+    def _place(card):
+        msg_where['card'] = card                    # (nothing is moved: _poll shows the progress in this card)
+
+    def _at(card, fn):
+        def handler(event):
+            if not _job['running']:                  # a running job's progress stays where it is
+                msg_where['card'] = card
+                _place(card)
+            for c, m in card_msgs.items():          # an older message of another card goes away
+                if c != card:
+                    m.visible = False
+            return fn(event)
+        return handler
 
     def _poll():
         with _job_lock:
@@ -579,10 +696,16 @@ def datasets_panel(dataset_sel=None):
         status.object = msg
         status.alert_type = ('info' if running else 'danger' if msg.startswith('Failed')
                              else 'warning' if msg.startswith('Stopped') else 'success')
-        job_bar.visible = job_bar.active = running
-        job_text.visible = running
-        stop_btn.visible = running
-        stop_btn.disabled = stopping
+        here = card_msgs.get(msg_where['card'])
+        if here is not None:
+            here.object, here.alert_type, here.visible = msg, status.alert_type, bool(msg)
+        for c, (t_, s_, b_) in card_jobs.items():     # only the card that started the job shows its progress
+            on = running and c == (msg_where['card'] or 2)
+            if t_.visible != on:
+                t_.visible = s_.visible = b_.visible = on
+                b_.active = on
+            s_.disabled = stopping
+        job_text, stop_btn, job_bar = card_jobs[msg_where['card'] or 2]
         if running:
             secs = int(time.time() - started)
             stage = next((l for l in reversed(lines) if l.startswith('> ')), '')
@@ -615,31 +738,56 @@ def datasets_panel(dataset_sel=None):
 
     poller = dataset_state.poll_while_running(_poll, lambda: _job['running'], period=1500)
 
+    # card headers name the ticked dataset(s) their buttons act on
+    ticked_panes = [sc.ticked_label() for _ in range(5)]          # cards 4 to 8
+    ppm_label = sc.ticked_label()
+
+    def _ticked(*_):
+        sc.set_ticked(ticked_panes, _selected())
+    ppm_label_update = lambda *_: setattr(ppm_label, 'object', f'Video: <b>{ppm_ds.value}</b>' if ppm_ds.value else '')
+    table.param.watch(_ticked, 'selection')
+    ppm_ds.param.watch(ppm_label_update, 'value')
+    ppm.param.watch(lambda *_: _ppm_options(), 'value')      # the list shows each video's value: keep it current
+
+    class _PpmListFollow:                 # a value set anywhere (card 1, another window): relabel the list
+        def changed(self, dataset, recording, value):
+            doc = pn.state.curdoc
+            if doc is not None:
+                doc.add_next_tick_callback(_ppm_options)
+            else:
+                _ppm_options()
+    ppm_ds._follow = _PpmListFollow()     # kept alive with the page (params_store holds it weakly)
+    ps.subscribe(ppm_ds._follow.changed)
     table.param.watch(_show_chunks, 'selection')
     table.param.watch(_slice_load, 'selection')
+    table.param.watch(_ppm_follow_tick, 'selection')
+    table.param.watch(_area_load, 'selection')
     for _w in slice_in.values():
         _w.param.watch(_slice_save, 'value')
     slice_reset.on_click(_slice_reset)
     refresh_btn.on_click(_refresh)
     untick_btn.on_click(lambda _: setattr(table, 'selection', []))
-    import_btn.on_click(_import)
-    extras_btn.on_click(_extra('extras'))
-    slice_btn.on_click(_extra('slice'))
-    cluster_btn.on_click(_extra('cluster'))
-    area_btn.on_click(_remeasure)
-    units_btn.on_click(_extra('motor_units'))
-    video_btn.on_click(_video)
-    stop_btn.on_click(_stop)
-    load_btn.on_click(_load)
-    remove_btn.on_click(_ask_remove)
-    share_btn.on_click(_share)
-    zarr_btn.on_click(_ask_zarr)
+    import_btn.on_click(_at(2, _import))
+    extras_btn.on_click(_at(4, _extra('extras')))
+    slice_btn.on_click(_at(4, _extra('slice')))
+    cluster_btn.on_click(_at(4, _extra('cluster')))
+    area_btn.on_click(_at(5, _remeasure))
+    units_btn.on_click(_at(4, _extra('motor_units')))
+    video_btn.on_click(_at(6, _video))
+    for _t, _s, _b in card_jobs.values():
+        _s.on_click(_stop)
+    load_btn.on_click(_at(2, _load))
+    remove_btn.on_click(_at(8, _ask_remove))
+    share_btn.on_click(_at(7, _share))
+    zarr_btn.on_click(_at(8, _ask_zarr))
     confirm_btn.on_click(_confirm)
     cancel_btn.on_click(_close_confirm)
     extra_in.param.watch(_refresh, 'value')
     if pn.state.curdoc is not None:
         pn.state.onload(lambda: (_poll(), poller() if _job['running'] else None))   # show a job already going
     _refresh()
+    _ticked()
+    ppm_label_update()
 
     setup = (pn.pane.Alert('CHROMAS is not set up, so results cannot be read from .zarr folders (exported results can '
                            'still be loaded): ' + '; '.join(problems), alert_type='warning', sizing_mode='stretch_width')
@@ -649,62 +797,102 @@ def datasets_panel(dataset_sel=None):
         '(`<name>.zarr`, using the CHROMAS Python), saves areas, positions and the territory picture to '
         '`processed/chromas_export/<name>/`, and loads them into the database for the CHROMAS tab. **Load exported '
         'results** only does the last part, for results exported earlier or on another computer. Runs started in the '
-        'form above are imported automatically. Tick datasets in the table, then press a button. The dataset you work on in '
+        'card 1 are imported automatically. Tick datasets in the table, then press a button. The dataset you work on in '
         'the other tabs is chosen in the sidebar; a new import is chosen there by itself.',
-        sizing_mode='stretch_width')
+        sizing_mode='stretch_width', max_width=sc.HELP_WIDTH)
+    H = sc.help_text
+    card2 = sc.card(2, 'Import results', 'Bring finished CHROMAS results into the dashboard.', intro, setup,
+                    pn.Row(extra_in, pn.Column(pn.Spacer(height=22), pn.Row(refresh_btn, untick_btn))), table,
+                    pn.Row(method_sel, pn.Column(pn.Spacer(height=22), pn.Row(import_btn, load_btn))), card_slots[2], kind='setup')
+    card3 = sc.card(3, 'Pixels per mm', 'Scale of the original video, used by every tab.',
+                    H('One value per **original video**, used by every tab (areas in mm², rates, distances and speeds) '
+                      'for every dataset made from it, now and later. A crop keeps the pixel size, so cropped copies '
+                      'use their original\'s value.\n\n'
+                      '- **A new video:** choose it in the list (every video in the CHROMAS data folder is there, with '
+                      'or without datasets), type the value and press **Set**. Or type it in card 1 before its first '
+                      'run.\n'
+                      '- **Changing a value** changes it for every dataset of that video: the confirmation says how '
+                      'many before anything changes. CHROMAS\'s results stay in pixels; only the mm values are worked '
+                      'out again.\n'
+                      '- Ticking a dataset in the table chooses its video here.'),
+                    pn.Row(ppm_ds, ppm.panel()), kind='setup', extra=ppm_label)
+    card4a = sc.card('4a', 'Motion-marker limits', 'The limits CHROMAS uses to choose motion markers for the slice step.',
+                     H('CHROMAS follows the skin with *motion markers*: small, steady, round chromatophores that pass '
+                       'every limit below. It slices only chromatophores whose centre lies inside a triangle of markers, '
+                       'so markers spread over the whole frame let it slice more (see the map\'s **Motion markers and '
+                       'slice coverage** on the Chromatophores tab). The shape limit excludes the most: a higher **max. '
+                       'eccentricity** (for example 0.8) admits slightly elongated chromatophores. The limits are saved '
+                       'for the ticked dataset and recorded with each run in `processed/exports/<dataset>/`.'),
+                     pn.Row(*[slice_in[k] for k in ('max_ecc', 'max_area', 'max_cv', 'area_cutoff')]),
+                     pn.Row(*[slice_in[k] for k in ('zero_proportion', 'zero_consecutive', 'min_num_motion_markers')],
+                            pn.Column(pn.Spacer(height=22), slice_reset)),
+                     pn.Column(slice_note, sizing_mode='stretch_width', margin=0), H(slice_help.object),
+                     kind='process', collapsed=True, nested=True)
+    card4 = sc.card(4, 'Extra CHROMAS steps', 'Quality checks, slicing for the flower plots, grouping and motor units '
+                    '(they need the `.zarr`).',
+                    pn.Row(extras_btn, slice_btn, cluster_btn, units_btn, slice_chunks),
+                    card_slots[4],
+                    H('**Export quality checks** saves pigment coverage, segmentation samples, registration between '
+                      'chunks and motion markers for the Chromatophores tab (an import does this too). **Run slice step** '
+                      'cuts each chromatophore into 36 wedges for the flower plots (minutes to an hour; the Chunks box '
+                      'limits it to some chunks, for example 0,2, which a dataset needs when its chunks have different '
+                      'numbers of chromatophores). **Run CHROMAS grouping** runs `chromas analyse cluster areas` on each '
+                      'chunk of the Chunks box (empty: the chunks that match). **Run motor-unit analysis** (after the '
+                      'slice step) runs the CHROMAS papers\' own method, `chromas ica` and `chromas analyse cluster ics`, '
+                      'for the CHROMAS Reports tab.'),
+                    chunk_info, card4a, kind='process', extra=ticked_panes[0])
+    card5 = sc.card(5, 'Measure areas again', "Re-run CHROMAS's area step with another minimum area, border or mask "
+                    'widening.',
+                    pn.Row(area_min, pn.Column(pn.Spacer(height=22), suggest_btn), area_border, area_dil,
+                           pn.Column(pn.Spacer(height=22), area_btn)),
+                    pn.Column(suggest_out, sizing_mode='stretch_width', margin=0),
+                    pn.Column(area_note, sizing_mode='stretch_width', margin=0),   # wrapped: a closed card keeps it hidden
+                    card_slots[5],
+                    H("Runs CHROMAS's area step (`chromas area`) on the ticked dataset again, then loads the result. "
+                      'It uses three settings:\n\n'
+                      '- **Minimum territory area** (px): territories smaller than this are left out. A smaller value '
+                      'measures more, smaller territories, which are often debris.\n'
+                      '- **Border** (px): territories this close to the edge of the frame are left out. 0 keeps them '
+                      'all, including chromatophores cut off by the edge (their areas read too small).\n'
+                      '- **Mask widening** (passes): CHROMAS measures only the chromatophores in the largest connected '
+                      'patch of pigment, which it takes as the skin. Before looking for that patch it grows the pigment '
+                      'by about 4.5 px per pass on every side, so two spots join when the gap between them is less than '
+                      'about 9 px per pass: about 90 px at 10 passes, about 540 px at 60. More passes join '
+                      'chromatophores that lie further apart; they also widen the outer territories into the gaps.\n\n'
+                      'The values you use are kept for the video and filled in for its next run. Measuring again can '
+                      'renumber the territories, so run the slice, grouping and motor-unit steps again afterwards.'),
+                    kind='process', collapsed=False, extra=ticked_panes[1])   # open: it is used often
+    card6 = sc.card(6, 'Quality-control video', "Draw CHROMAS's segmentation or territories on the footage.",
+                    pn.Row(video_kind, video_chunk, video_secs, pn.Column(pn.Spacer(height=22), video_btn)),
+                    card_slots[6],
+                    H('`chromas generate` draws what it found on the footage - the **segmentation** (what it took for '
+                      'pigment) or each chromatophore\'s **territory** - for one chunk, from its start. Play it in the '
+                      'Chromatophores tab, Quality checks. The best way to see pigment it missed, or debris it took for '
+                      'pigment.'),
+                    kind='process', collapsed=True, extra=ticked_panes[2])
+    card7 = sc.card(7, 'Share datasets (CSV)', 'A zip of CSV files, pictures, `settings.csv` and a README for a student '
+                    'or collaborator.',
+                    pn.Row(share_btn, share_mode),
+                    card_slots[7],
+                    H('Tick one, several or all (the tick box in the table header), then **Share datasets (CSV)**. Each '
+                      'zip holds the dataset\'s CSV files (areas, positions, focus, quality checks and, if analysed, the '
+                      'activation results), the outline pictures, `dataset_info.csv` (how it was made), `settings.csv` '
+                      '(the dashboard settings, including pixels per mm) and a README explaining every file and column. '
+                      'They open in Excel, R, Python or MATLAB with no CHROMAS or dashboard. **One zip for all ticked** '
+                      'puts them in one file, a folder each, with `datasets.csv` listing them. The zips go to '
+                      '`processed\\shared`, which opens when they are ready.'),
+                    kind='output', extra=ticked_panes[3])
+    card8 = sc.card(8, 'Remove datasets', 'Take datasets out of the dashboard, or delete a CHROMAS result.',
+                    pn.Row(remove_btn, zarr_btn),
+                    card_slots[8], confirm_box,
+                    H('**Remove from dashboard** deletes the dataset\'s database rows, exported files and Activation '
+                      'results; its CHROMAS result (.zarr) is kept, so it can be imported again. **Delete CHROMAS result '
+                      '(.zarr)** moves one result folder into a `_deleted` folder (recoverable) and asks you to type its '
+                      'name. Example datasets (named after a folder in `examples/`) are never removed.',
+                      styles={'color': '#a32d2d'}),
+                    kind='danger', extra=ticked_panes[4])
+    _place(msg_where['card'] or 2)
     return pn.Column(
-        run_form(), pn.layout.Divider(),
-        pn.pane.Markdown('### Import CHROMAS results'), intro, setup,
-        pn.Row(extra_in, pn.Column(pn.Spacer(height=22), pn.Row(refresh_btn, untick_btn))), table,
-        pn.Row(method_sel, pn.Column(pn.Spacer(height=22), pn.Row(import_btn, load_btn))),
-        pn.pane.Markdown('**Extra CHROMAS results** for the ticked datasets (they need the `.zarr`): **Export quality '
-                         'checks** saves pigment coverage, segmentation samples, registration between chunks and motion '
-                         'markers for the Chromatophores tab (an import does this too); **Run slice step** cuts each '
-                         'chromatophore into 36 wedges for the flower plots (minutes to an hour; the Chunks box limits it to some chunks, '
-                         'for example 0,2, which a dataset needs when its chunks have different numbers of chromatophores); **Run CHROMAS '
-                         'grouping** runs `chromas analyse cluster areas` on each chunk of the Chunks box (empty: the chunks that match); **Run motor-unit analysis** (after the slice step) runs the '
-                         'CHROMAS papers\' own method, `chromas ica` and `chromas analyse cluster ics`, for the '
-                         'Advanced analytics tab.', sizing_mode='stretch_width'),
-        pn.Row(extras_btn, slice_btn, cluster_btn, units_btn, slice_chunks),
-        pn.pane.Markdown('**Motion markers for the slice step.** CHROMAS follows the skin with *motion markers*: small, '
-                         'steady, round chromatophores that pass every limit below. It slices only chromatophores whose '
-                         'centre lies inside a triangle of markers, so markers spread over the whole frame let it slice '
-                         'more (see the map\'s **Motion markers and slice coverage** on the Chromatophores tab). The '
-                         'shape limit excludes the most: a higher **max. eccentricity** (for example 0.8) admits slightly '
-                         'elongated chromatophores. The limits are saved for the ticked dataset and recorded with each '
-                         'run in `processed/exports/<dataset>/`.', sizing_mode='stretch_width'),
-        pn.Row(*[slice_in[k] for k in ('max_ecc', 'max_area', 'max_cv', 'area_cutoff')]),
-        pn.Row(*[slice_in[k] for k in ('zero_proportion', 'zero_consecutive', 'min_num_motion_markers')],
-               pn.Column(pn.Spacer(height=22), slice_reset)),
-        slice_note,
-        slice_help,
-        pn.pane.Markdown('**Measure areas again** runs CHROMAS\'s area step (`chromas area`) with another **minimum territory '
-                         'area**, **border** and **mask widening**, then loads the result. CHROMAS leaves out territories under the minimum area '
-                         'and within the border of the frame (its defaults are 200 px and 40 px); a smaller minimum measures more, '
-                         'smaller territories, which are often debris. CHROMAS keeps only the largest connected group of pigmented regions as the body and gives territories only inside it, so chromatophores far from the main group get none; a larger **mask widening** (try 30 to 40) joins them to it, and also adds territory in the gaps. It replaces the areas of the ticked dataset and can '
-                         'renumber the territories, so run the slice, grouping and motor-unit steps again afterwards.', sizing_mode='stretch_width'),
-        pn.Row(area_btn, area_min, area_border, area_dil),
-        chunk_info,
-        pn.Row(job_text, stop_btn, sizing_mode='stretch_width', align='center'), job_bar,
-        pn.pane.Markdown('**Quality-control video** for the ticked datasets: `chromas generate` draws what it found on the '
-                         'footage - the **segmentation** (what it took for pigment) or each chromatophore\'s '
-                         '**territory** - for one chunk, from its start. Play it in the Chromatophores tab, Quality checks. '
-                         'The best way to see pigment it missed, or debris it took for pigment.',
-                         sizing_mode='stretch_width'),
-        pn.Row(video_kind, video_chunk, video_secs, pn.Column(pn.Spacer(height=22), video_btn)),
-        pn.pane.Markdown('**Share datasets** as CSV for a student or collaborator: tick one, several or all (the tick '
-                         'box in the table header), then **Share datasets (CSV)**. Each zip holds the dataset\'s CSV '
-                         'files (areas, positions, focus, quality checks and, if analysed, the activation results), '
-                         'the outline pictures, `dataset_info.csv` (how it was made) and a README explaining every file '
-                         'and column. They open in Excel, R, Python or MATLAB with no CHROMAS or dashboard. **One zip '
-                         'for all ticked** puts them in one file, a folder each, with `datasets.csv` listing them. The '
-                         'zips go to `processed\\shared`, which opens when they are ready.',
-                         sizing_mode='stretch_width'),
-        pn.Row(share_btn, share_mode),
-        pn.pane.Markdown('**Remove datasets** (tick them in the table first). **Remove from dashboard** deletes the '
-                         'dataset\'s database rows, exported files and Activation results; its CHROMAS result (.zarr) is '
-                         'kept, so it can be imported again. **Delete CHROMAS result (.zarr)** moves one result folder '
-                         'into a `_deleted` folder (recoverable) and asks you to type its name. Example '
-                         'datasets (named after a folder in `examples/`) are never removed.', sizing_mode='stretch_width'),
-        pn.Row(remove_btn, zarr_btn), confirm_box,
-        status, log_view, sizing_mode='stretch_width')
+        run_form(), card2, card3, card4, card5, card6, card7, card8,
+        log_view,
+        sizing_mode='stretch_width')

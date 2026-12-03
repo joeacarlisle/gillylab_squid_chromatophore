@@ -21,6 +21,7 @@ import holoviews as hv
 import numpy as np
 import pandas as pd
 import panel as pn
+import section_card as sc
 from scipy.cluster.hierarchy import fcluster, leaves_list, linkage
 from scipy.spatial.distance import squareform
 
@@ -38,17 +39,17 @@ def lazy_card(title, make, before_open=None):
     """A collapsed panel that builds its content the first time it is opened: make() returns the content (usually a
     pn.bind, which then follows the dataset selector).  before_open(), if given, runs first, every time the panel is
     opened for the first time.  Panels that stay closed cost nothing."""
-    card = pn.Card(pn.pane.Markdown('*Open this panel to draw it.*'), title=title, collapsed=True,
-                   sizing_mode='stretch_width')
+    card = sc.add_arrow(pn.Card(pn.pane.Markdown('*Open this panel to draw it.*'), title=title, collapsed=True,
+                                sizing_mode='stretch_width'))
     built = []
 
-    def _open(event):
-        if not event.new and not built:
+    def _open(opened):
+        if opened and not built:
             built.append(True)
             if before_open is not None:
                 before_open()
-            card[:] = [make()]
-    card.param.watch(_open, 'collapsed')
+            sc.set_content(card, [make()])
+    sc.watch_open(card, _open)
     return card
 EXPANDED = 0.2            # a chromatophore counts as expanded when its area is 20% above its resting area
 GROUP_COLORS = ['#1f77b4', '#d62728', '#2ca02c', '#9467bd', '#ff7f0e', '#17becf', '#8c564b', '#e377c2', '#bcbd22',
@@ -222,6 +223,10 @@ def _colour(g):
     return '#9a9a9a' if g < 0 else GROUP_COLORS[int(g) % len(GROUP_COLORS)]
 
 
+MAP_FADE = 0.55                                  # the territory picture is faded this far towards white
+MAP_GREY = '#{0:02x}{0:02x}{0:02x}'.format(round(255 * MAP_FADE))   # its black background after fading (#8c8c8c)
+
+
 def _background(dataset, width=900):
     """overlay.png scaled to `width`, as an hv.RGB in image pixel coordinates (y down), or None."""
     p = export_dir(dataset) / 'overlay.png'
@@ -230,7 +235,7 @@ def _background(dataset, width=900):
         return None
     H, Wd = img.shape[:2]
     small = cv2.resize(img, (width, int(H * width / Wd)), interpolation=cv2.INTER_AREA)
-    small = (small * 0.45 + 255 * 0.55).astype(np.uint8)
+    small = (small * (1 - MAP_FADE) + 255 * MAP_FADE).astype(np.uint8)
     return hv.RGB(cv2.cvtColor(small, cv2.COLOR_BGR2RGB), bounds=(0, -H, Wd, 0), kdims=['x_px', 'y_plot'])
 
 
@@ -321,6 +326,14 @@ def _keep_proportions(plot, element):
         fig.x_range = DataRange1d(renderers=pts[:1], range_padding=0.04)
         fig.y_range = DataRange1d(renderers=pts[:1], range_padding=0.04)
     plot_tools._add_fullscreen(plot, element)
+
+
+def _grey_map(plot, element):
+    """Main map hook: _keep_proportions, then a grey background (after the dashboard's white one) the same as the
+    faded territory picture's, so the map looks the same with the picture on or off."""
+    _keep_proportions(plot, element)
+    plot.state.background_fill_color = MAP_GREY
+    plot.state.background_fill_alpha = 0.999
 
 
 def fit(width, height):
@@ -414,7 +427,7 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
             layers += cover['above']
         layers += _number_layers(m, nums, cells)
         ov = hv.Overlay(layers).opts(**_map_size(m, 640), xaxis=None, yaxis=None, active_tools=['tap'],
-                                     hooks=[_keep_proportions], title=title, **_map_frame(m))
+                                     hooks=[_grey_map], title=title, **_map_frame(m))
         return wide(ov)
 
     reset_btn = pn.widgets.Button(name='Reset map', button_type='default', width=110)

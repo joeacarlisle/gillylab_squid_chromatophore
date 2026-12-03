@@ -22,6 +22,7 @@ import holoviews as hv
 import numpy as np
 import pandas as pd
 import panel as pn
+import section_card as sc
 
 import chromas_activation as ca
 import params_store as ps
@@ -347,7 +348,7 @@ def activation_panel(dataset_sel):
     defaults = ca.load_settings()
     configs = _configs()
     config_sel = pn.widgets.Select(name='Settings file', options=list(configs), value=NO_CONFIG, width=240)
-    ppm = PpmControl(dataset_sel, 'Activation tab', width=260, help_text=False)   # shared with every tab; changed with its Set button
+    ppm = PpmControl(dataset_sel, 'Activation tab', width=260, editable=False)   # read-only here: set on the Datasets tab
     roi_in = pn.widgets.TextInput(name='Region: x y width height (empty = whole frame)', width=300,
                                   value=' '.join(str(int(v)) for v in defaults['roi']))
     z_in = pn.widgets.FloatInput(name='Onset (noise sigmas)', value=float(defaults['onset_z']), step=0.5, width=150)
@@ -368,9 +369,9 @@ def activation_panel(dataset_sel):
         '- **Settings file**: a saved set of the values below. *(project defaults)* uses `config.defaults.toml`; an '
         '`examples/<name>/example.toml` file sets the scale and region for that example video, and a dataset with its '
         'own examples folder gets it by itself.\n'
-        '- **Pixels per mm (of the original video)**: one value per video, shared by every dataset made from it on '
-        'every tab. With it, distances and wave speeds are also given in mm and mm/s; 0 = unknown, so they stay in '
-        'pixels. Type a new value, check what it changes, then press **Set**.\n'
+        '- **Pixels per mm**: the original video\'s value, set on the **2 Datasets** tab and shared by every '
+        'dataset made from that video. With it, distances and wave speeds are also given in mm and mm/s; unknown = '
+        'they stay in pixels. A settings file\'s own value is used only when the video has none.\n'
         '- **Region (x y width height)**: only the chromatophores whose centres lie in this box, in master-frame pixels '
         '(the map\'s coordinates), are analysed; the rest are left out. Empty = the whole frame.\n'
         '- **Onset (noise sigmas)**: an event starts when a chromatophore expands faster than this many times its own '
@@ -492,7 +493,7 @@ def activation_panel(dataset_sel):
             'CHROMAS run numbers its chromatophores afresh, so the numbers below (and in the lists) may belong to '
             'chromatophores that no longer exist. Press **Analyse dataset** above to refresh them.',
             alert_type='warning', sizing_mode='stretch_width')] if stale else []) + [
-                 pn.Card(_summary_pane(res), title='Result', collapsed=False, sizing_mode='stretch_width'),
+                 sc.add_arrow(pn.Card(_summary_pane(res), title='Result', collapsed=False, sizing_mode='stretch_width')),
                  lazy('Are neighbours activated together?', lambda: _coupling_pane(res), 'coupling'),
                  lazy('Does the whole patch move together?', lambda: _synchrony_pane(res), 'synchrony'),
                  lazy('Activation events', lambda: _events_pane(res), 'events'),

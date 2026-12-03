@@ -131,7 +131,10 @@ def settings():
             'method': cfg.get('method', 'lookup'), 'focus_threshold': float(cfg.get('focus_threshold', 0.01)),
             'min_chunk_frames': int(cfg.get('min_chunk_frames', 100)),
             'n_workers': int(cfg.get('n_workers', 2)),
-            'min_registration_points': int(cfg.get('min_registration_points', 40))}
+            'min_registration_points': int(cfg.get('min_registration_points', 40)),
+            # the area step (project defaults; a video's saved values win): see config.defaults.toml
+            'area': {'min_territory_area': int(cfg.get('min_territory_area', 200)), 'border': int(cfg.get('border', 0)),
+                     'mask_widening': int(cfg.get('mask_widening', 60))}}
 
 
 def check_install(st=None):
@@ -395,8 +398,12 @@ def lookup_table_problem(table, video, frame=None):
     return None
 
 
+AREA_FLAGS = {'mask_widening': '--cleanqueen-dilation-iterations', 'border': '--remove-border',
+              'min_territory_area': '--cleanqueen-min-area'}     # chromas run's names for the area step's -cqd, -rb, -cma
+
+
 def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False, weights=None, log=print,
-                 new_lookup=False, min_chunk_frames=None):
+                 new_lookup=False, min_chunk_frames=None, area=None):
     """Run `chromas run` on a video.  Returns the dataset (.zarr folder), its id, the video path used and the lookup
     table that made it (None for the other methods).
 
@@ -467,6 +474,9 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
            '--min-chunk-duration', min_chunk_frames if min_chunk_frames is not None else st['min_chunk_frames']]
     if weights_file:
         cmd += ['--weights', weights_file]
+    for k, flag in AREA_FLAGS.items():          # area step: the video's saved values, else the project defaults
+        v = (area or {}).get(k)
+        cmd += [flag, int(v if v is not None else st['area'][k])]
     if st['n_workers'] > 0:
         # Dask gives each worker (total memory / n_workers). CHROMAS's own default of 4 leaves ~4 GB each, too little to segment
         # 150 frames of 1920x1080 at once (frames fail silently and registration then sees an empty frame).
@@ -1095,11 +1105,11 @@ def rerun_areas(zarr_path, dataset_id, min_area=200, border=40, log=print, dilat
 
 
 def run_and_import(video, name=None, method=None, focus_threshold=None, gpu=False, weights=None, log=print,
-                   new_lookup=False, min_chunk_frames=None):
+                   new_lookup=False, min_chunk_frames=None, area=None):
     """The whole chain: chromas run, export, load.  Returns the dataset id."""
     st = settings()
     zarr_path, dataset_id, video, used_table = run_pipeline(video, name, method, focus_threshold, gpu, weights, log,
-                                                            new_lookup, min_chunk_frames)
+                                                            new_lookup, min_chunk_frames, area)
     done = import_dataset(zarr_path, dataset_id, video_path=video, method=method or st['method'], log=log)
     update_run_info(dataset_id, areas_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'))
     note = keep_small_dataset(zarr_path)

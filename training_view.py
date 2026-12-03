@@ -34,6 +34,7 @@ import holoviews as hv
 import numpy as np
 import pandas as pd
 import panel as pn
+import section_card as sc
 
 import chromas_bridge as cb
 import chromas_training as ct
@@ -352,9 +353,9 @@ class TrainingTab:
             '(solid red). Section 3 also brings it back before it makes the masks. Opening the frame again shows your '
             'corrections as the checkerboard. Any editor that saves PNG works the same way: the file is '
             '`edit\\<name>.png` in the set\'s folder.', sizing_mode='stretch_width')
-        rules = pn.Card(self.rules_in, pn.Row(self.rules_btn, self.open_btn), title='Painting rules for this set',
-                        collapsed=True, sizing_mode='stretch_width')
-        network = pn.Card(
+        rules = sc.add_arrow(pn.Card(self.rules_in, pn.Row(self.rules_btn, self.open_btn),
+                                     title='Painting rules for this set', collapsed=True, sizing_mode='stretch_width'))
+        network = sc.add_arrow(pn.Card(
             pn.pane.Markdown(
                 'Starts from the network that comes with CHROMAS (trained on cuttlefish) and trains it further on your '
                 'frames: `chromas train -m fcn_resnet50 -c 2`. Practical on an NVIDIA GPU (about an hour); on a CPU it '
@@ -368,9 +369,9 @@ class TrainingTab:
             pn.Row(self._progress['network'][0], self._progress['network'][2]), self._progress['network'][1],
             self.nn_cmd, pn.Row(self.run_sel), self.run_view,
             title='Neural network (fine-tune the one supplied with CHROMAS)', collapsed=True,
-            sizing_mode='stretch_width')
+            sizing_mode='stretch_width'))
         b = lambda w: pn.Column(pn.Spacer(height=22), w)
-        sections = pn.Accordion(
+        sections = sc.accordion(
             ('1. Get frames from a video', pn.Column(
                 pn.pane.Markdown(
                     'Pick a video and which moments to use. **Show these frames** shows them first; **Save these '

@@ -1,4 +1,4 @@
-"""The Advanced analytics tab (was "Supplemental"): reports modelled on the figures of the CHROMAS papers (Ukrow et al. 2025, and the motor-unit
+"""The CHROMAS Reports tab (was "Supplemental"): reports modelled on the figures of the CHROMAS papers (Ukrow et al. 2025, and the motor-unit
 paper that follows it), for the dataset chosen in the sidebar.  The papers' notebooks were not available, so these
 are built from the figures and from what the exported CHROMAS results contain.
 

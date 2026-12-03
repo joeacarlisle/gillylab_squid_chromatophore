@@ -13,7 +13,7 @@ A separate **Signal** add-on measures the brightness of boxes on the whole anima
 | For | close-up skin video, one chromatophore at a time | distant footage of a whole animal |
 | Measures | area of every chromatophore over time, activation, waves, motor units, groups | brightness of boxes on the animal: flashing, flickering, phase |
 | Needs | the separate CHROMAS install (`gillylab_chromas`) | nothing besides this project |
-| Dashboard tabs | Video, Datasets, Chromatophores, Activation, Advanced analytics, Training | Signal |
+| Dashboard tabs | Video, Datasets, Chromatophores, Activation, CHROMAS Reports, Advanced Analytics, Training | Signal |
 | Database | `processed/gl_chromas.duckdb` | `processed/gl_chromatophore.duckdb` |
 | Demo | none | `chromatophore_signal_demo` script (see *Signal demo*) |
 
@@ -149,7 +149,7 @@ The tabs come in two groups, each following its own choice in the sidebar: the C
 1. Install CHROMAS from `gillylab_chromas` (see its `INSTALL.md`) next to this folder, and this project (see *Installation*).
 2. Start the dashboard (see *Running the dashboard*). It opens on the **Datasets** tab.
 3. In the **Video** tab, check a video and prepare it if needed; in the **Datasets** tab, run CHROMAS on it. The result is chosen in the sidebar by itself.
-4. Explore it in the **Chromatophores**, **Activation** and **Advanced analytics** tabs.
+4. Explore it in the **Chromatophores**, **Activation**, **CHROMAS Reports** and **Advanced Analytics** tabs.
 
 ### What it does
 
@@ -164,22 +164,27 @@ The sidebar shows the chosen **CHROMAS dataset** and how far it is (in the datab
 | Tab | What it is for |
 |---|---|
 | **Video** | Check codec, frame rate and exact frame count, place and check a crop, and cut or convert the video for CHROMAS with ffmpeg. The original is never changed. |
-| **Datasets** | Run CHROMAS on a video, import a `.zarr` result or results exported earlier, and run the extra steps a dataset needs: quality checks, the slice step, CHROMAS grouping, the motor-unit analysis, quality-control videos, and **Measure areas again**. A table lists every dataset with its next step and how good the run is: chromatophores measured out of numbered (in total and per chunk), median area per chunk, whether the chunks agree, frames in focus, the lookup table used, and which later steps are done (columns show yes or no; stale means a step was run before the areas were measured again). |
+| **Datasets** | Numbered cards in workflow order, each with a coloured strip by kind of action (blue: set up and bring in; teal: CHROMAS processing; green: share; red: removes data): **1 Run CHROMAS** (shared settings, then **1a** the new method with the colour picker and **1b** the original method with CHROMAS's own window), **2 Import results** (the dataset table), **3 Pixels per mm** (per original video), **4 Extra CHROMAS steps** (quality checks, slice step, grouping, motor units; **4a** motion-marker limits), **5 Measure areas again**, **6 Quality-control video**, **7 Share datasets (CSV)** and **8 Remove datasets**. A card's header names the ticked dataset its buttons act on, and a job's progress and result appear in the card whose button started it. The table lists every dataset with its next step and how good the run is: chromatophores measured out of numbered (in total and per chunk), median area per chunk, whether the chunks agree, frames in focus, the lookup table used, and which later steps are done (columns show yes or no; stale means a step was run before the areas were measured again). |
 | **Chromatophores** | A map of the chromatophores coloured by a measure (click one, or drag a box, to plot it); the area of each over time and a heat map; histograms of resting size, largest expansion and time expanded; groups that move together; flower plots (after the slice step); and quality checks: focus over time, pigment coverage, registration between chunks, sample frames next to their segmentation, and overlay videos. |
 | **Activation** | Activation events per chromatophore, whether neighbours are activated together, wave speed and direction, and a replay next to the video (see below). |
 | **Training** | Train a random forest or fine-tune the neural network on frames you paint by hand, step by step as in [docs/TRAINING_THE_NETWORK.md](docs/TRAINING_THE_NETWORK.md), in five sections with pictures along the way: **1** frames from a video in the CHROMAS data folder (shown before saving; frames not needed can be removed), **2** drafts from a lookup table, corrected in **Microsoft Paint** (frame, paint and mask side by side), **3** masks, **4** training: a random forest (**Quick**: one forest of 32 trees in minutes, or the full settings search of `chromas train`, hours; crop squares shown on each frame and chosen by clicking; progress bar and Stop) or the network, **5** scores on the test frames against lookup, and putting the model in the Run CHROMAS form. |
-| **Advanced analytics** | Reports modelled on the figures of the CHROMAS papers: the 36 wedge traces of a chromatophore, motor units (the papers' method), wedge correlation clusters (a shortcut of this project, not motor units), cluster statistics and network, wedge orientation, CHROMAS's own groups, expansion against relaxation speed, and the overlap of two chunks. The wedge reports need the slice step. |
+| **CHROMAS Reports** | Reports modelled on the figures of the CHROMAS papers: the 36 wedge traces of a chromatophore, motor units (the papers' method), wedge correlation clusters (a shortcut of this project, not motor units), cluster statistics and network, wedge orientation, CHROMAS's own groups, expansion against relaxation speed, and the overlap of two chunks. The wedge reports need the slice step. |
+| **Advanced Analytics** | The lab's own reports on the CHROMAS areas: the **rate of area change** of each chosen chromatophore (central difference as Igor Pro's *Differentiate* and the lab's original *Derivatives* figure, or forward difference), in mm² or pixels per frame or second; the **Activation Threshold** (activation = first frame with a rate above it) and **Retraction Threshold** (end = the first frame back above minus this value for good, after falling below it), with duration = end - activation, in a table; a **map** to click chromatophores into the graph; downloads of the rates, the table and the settings, each saved with its exact settings. |
+
+Panels that open and close have a small button at the left of the title bar: **▸ click to open** while closed, **▾ close** while open (clicking the title text does nothing). Cards stay openable after switching tabs. While a job runs (a CHROMAS run, an import, an extra step, a share), the black header shows **⏳ … elapsed** and where it was started, from any tab.
 
 ### Choosing the colours (lookup method)
 
 For a step-by-step guide to getting the best results with this method, with how to read the dataset table and improve a run, see [docs/TUTORIAL_LOOKUP.md](docs/TUTORIAL_LOOKUP.md).
 
-* **Colour picker (recommended).** Load a frame and click the colours yourself (**Background** first, then **Chromatophore**), or press **Suggest colours** to replace your clicks with colours found in the frame. Check the preview, correct it with your own clicks (any number of **Background** and **Chromatophore** clicks), step through other suggestions with **Next suggestion** and **Previous suggestion**, then press **Use these colours and run CHROMAS**.
-* **CHROMAS's own window.** Press **Run CHROMAS** with the lookup method and CHROMAS opens its window on the first frame. Click the background first, then at least one chromatophore, then press Q. Only the first click is background.
-* **Running the same video again.** A run with the same dataset name replaces that dataset. The colours are saved for the video and **Run CHROMAS** reuses them without opening a window; choose new colours in the colour picker below. A copy of the colours behind each result is kept in `processed/chromas_export/<dataset>/lookup_table.npz`.
-* **Measure areas again** (Datasets tab) repeats CHROMAS's area step with another minimum territory area, border and mask widening (defaults 200 px, 40 px and 10) without a new run. CHROMAS keeps only the largest connected group of pigmented regions as the body and gives territories only inside it, so chromatophores far from that group (for example separate patches in a close-up) get none; a larger **mask widening** (try 30 to 40) joins them to it, and also adds territory in the gaps. Territory numbers can change, so run the slice, grouping and motor-unit steps again afterwards.
-* **Focus threshold and Min chunk** (Run CHROMAS form). CHROMAS drops frames below the focus threshold (default 0.01) and keeps only in-focus stretches of at least **Min chunk** frames (default 100). A short or soft video can have no stretch that long: the run then stops with an error, and a lower threshold or a lower Min chunk (for example 50) fixes it.
-* **Run bar and Stop.** While CHROMAS runs, a bar with the elapsed time and the step's percentage appears under **Run CHROMAS**, with a **Stop** button that ends the process. Output printed so far stays in the output box, and a partly written result can be replaced by running the video again with the same dataset name.
+* **1a Run CHROMAS on a video (new method, recommended): the colour picker.** Load a frame and click the colours yourself (**Background** first, then **Chromatophore**), or press **Suggest colours** to replace your clicks with colours found in the frame. Check the preview, correct it with your own clicks (any number of **Background** and **Chromatophore** clicks), step through other suggestions with **Next suggestion** and **Previous suggestion**, then press **Use these colours and run CHROMAS**. The two pictures resize to the page and fill the screen with the toolbar's full-screen button.
+* **1b Run CHROMAS (original method): CHROMAS's own window.** Press **Run CHROMAS** with the lookup method and CHROMAS opens its window on the first frame, every run, as `chromas run` does. Click the background first, then at least one chromatophore, then press Q. Only the first click is background.
+* **Running the same video again.** Use a new dataset name: a run never replaces an existing dataset (if the name is taken it stops before starting and suggests a free one). In the dashboard the colours are chosen again for each run (1a or 1b); the command line of `chromas_bridge.py` reuses the table saved for the video. A copy of the colours behind each result is kept in `processed/chromas_export/<dataset>/lookup_table.npz`.
+* **Measure areas again** (Datasets tab) repeats CHROMAS's area step with another minimum territory area, border and mask widening without a new run. This project's defaults are **200 px, 0 px and 60** (`config.defaults.toml`; CHROMAS's own are 200, 40 and 10), Run CHROMAS uses them too, and values used for a video are saved for it and win. CHROMAS keeps only the largest connected group of pigmented regions as the body and gives territories only inside it, so chromatophores far from that group (for example separate patches in a close-up) get none; a larger **mask widening** joins them to it, and also adds territory in the gaps. Mask widening counts passes: each grows the pigment by about 4.5 px on every side, so spots join across gaps under about 9 px per pass (about 90 px at CHROMAS's 10, which suits dense skin; about 540 px at this project's 60, which joins the spread-out chromatophores of the FASTEC recordings). Border 0 keeps chromatophores cut off by the frame edge; their areas read too small. Territory numbers can change, so run the slice, grouping and motor-unit steps again afterwards.
+* **Choosing Min. territory area.** Rule of thumb: about ¼ × (spacing between neighbouring chromatophores, in px)². The **Suggest a minimum** button in card 5 instead checks the ticked dataset's own results: it counts a chromatophore as real when it is found in at least half the frames and its largest area is at least a quarter of the typical largest area, and suggests the largest minimum that loses none of those (or says to keep the current value). Small territories are sensitive to debris and to how crowded the skin is, so check the map on Advanced Analytics after measuring again.
+* **Why "measured of numbered" can be low.** CHROMAS numbers every candidate spot first, then deletes territories smaller than Min. territory area (and, with Border, those at the frame edge, and with too little Mask widening, those outside the skin mask). Deleted numbers stay in the count but get no area. Example: FASTEC 000005_h264 numbered 300; about 98 territories were under 200 px (specks and debris), about 109 more were 200–2,999 px, so Min. territory area 200 measures 202 and 3,000 measures 93. Lower the minimum in card 5 to bring the mid-sized ones back.
+* **Settings of card 1, filled in per video.** Choosing a video fills in its **Focus threshold**, **Min chunk** and the three area settings (**Min. territory area**, **Border**, **Mask widening**) from the values saved for it, else the project defaults (0.01, 100 and 200 / 0 / 60); the values a run uses are saved for the video. CHROMAS drops frames below the focus threshold and keeps only in-focus stretches of at least Min chunk frames: a short or soft video can have no stretch that long, and a lower threshold or Min chunk (the FASTEC recordings use 0.008 and 50) fixes it. Card 1 also shows the video's **pixels per mm** read-only, or a box to type it for a video that has none yet (saved when the run starts).
+* **Progress and Stop.** While CHROMAS runs, a bar with the elapsed time and the step's percentage, a **Stop** button and then the result appear right under the button that started the run (1a or 1b); the header shows the run from any tab. The last 40 output lines are in the closed **CHROMAS output** panel at the bottom of card 1, and the whole output in `processed/chromas_last_run.log`.
 
 ### CHROMAS demos
 
@@ -275,6 +280,10 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 |   chromatophore_holoviews.py          the dashboard (every tab)
 |   plot_tools.py                       a full-screen button on every dashboard plot
 |   dataset_state.py                    the CHROMAS dataset chosen in the sidebar, shared by the CHROMAS tabs
+|   section_card.py                     the numbered, colour-coded cards and the "click to open" title bars
+|   job_header.py                       the "job running" line in the header (seen from every tab)
+|   territory_suggest.py                card 5's Suggest a minimum (min. territory area from the dataset's own results)
+|   params_store.py, ppm_control.py     saved settings (per dataset, per video, snapshots) and the pixels-per-mm control
 |
 |   --- CHROMAS analysis ---
 |   chromas_bridge.py                   runs CHROMAS in its own environment and loads its results into DuckDB
@@ -291,7 +300,9 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 |   chromatophore_views.py              the Chromatophores tab's map, distributions, groups, flowers and quality checks
 |   chromas_activation.py               activation events, neighbour coupling and waves on CHROMAS results
 |   activation_view.py, replay_view.py  the Activation tab and its replay
-|   supplemental_view.py                the Advanced analytics tab (reports modelled on the CHROMAS paper figures)
+|   supplemental_view.py                the CHROMAS Reports tab (reports modelled on the CHROMAS paper figures)
+|   customized_view.py                  the Advanced Analytics tab (rate of area change, thresholds, durations)
+|   lookup_picker.py                    the colour picker of card 1a (lookup colours with a live preview)
 |   chromas_training.py                 export frames, draft and convert hand-painted masks for training
 |   chromas_score_segmentation.py       score lookup / random forest / network against hand masks (CHROMAS environment)
 |   make_fake_chromas.py                writes a synthetic CHROMAS-style dataset for trying the bridge
@@ -332,7 +343,7 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 
 * **chromas_bridge.py** - Starts CHROMAS (installed in `gillylab_chromas`) as a separate process, starts the export step, and loads the results into `processed/gl_chromas.duckdb`.
 * **chromas_export.py** - Reads a CHROMAS Zarr dataset and writes CSV, PNG and JSON files. It runs in the CHROMAS environment, not this one.
-* **chromas_view.py** - The form that starts a CHROMAS run (in the Datasets tab), and the Chromatophores tab: plots of the chromatophore areas.
+* **chromas_view.py** - Card 1 of the Datasets tab (Run CHROMAS: shared settings, 1a and 1b), and the Chromatophores tab: plots of the chromatophore areas.
 * **video_view.py**, **video_prep.py** - The Video tab (the first tab). **Check video** (codec, size, frame rate, exact frame count), **Show full frame / Show frame with crop / Show 4 frames / Check crop** (place the crop; the **Preview time** slider chooses the frame), **Make H.264 copy and check it** (an H.264 `.mp4`, optionally cropped or trimmed, written to the CHROMAS data folder and checked against the original; a record with the checksum of the original goes to `processed/video_prep/`), and **Make clicking copy at the preview time** (a copy whose first frame is the frame at the preview time, optionally reversed, for clicking lookup colours on large chromatophores; use it only for clicking). The original is never changed.
 * **chromas_activation.py** - Finds activation events in the CHROMAS areas, decides whether neighbouring chromatophores are activated together (permutation test), and measures the speed and direction of waves. See *Activation, neighbours and waves*.
 * **make_fake_chromas.py** - Writes a synthetic CHROMAS-style dataset (60 chromatophores, 2 chunks) so the bridge can be tried before there is real CHROMAS output.
@@ -369,6 +380,33 @@ The dashboard stops responding after a period of inactivity and needs to be refr
 
 Joe Carlisle - joeacarlisle@gmail.com
 
+## Where the data lives
+
+Four formats, each for one job. Every kind of data has **one home** (its source of truth); everything else is a copy
+or a record, and the copies can always be made again from the home.
+
+| Kind of data | Home (source of truth) | Copies and records |
+|---|---|---|
+| CHROMAS's own results (segmentation, registration, per-frame data) | `<CHROMAS output>/<dataset>.zarr` (Zarr, written by CHROMAS) | none; the extra steps (slice, grouping, motor units, QC video, areas again) read it |
+| Measurements: areas, positions, focus, quality checks | `processed/chromas_export/<dataset>/` (CSV, plus `info.json` and `run_info.json`: how it was made) | **DuckDB** `processed/gl_chromas.duckdb` is a working copy for fast plots; **Load exported results** rebuilds it from the CSVs, so a broken database loses nothing |
+| Activation results | `processed/chromas_activation/<dataset>/` (CSV, `summary.json`) | the summary also records the pixels per mm and settings that analysis used |
+| Pixels per mm | `processed/recordings/<original video>.json` only (set in card 3 of the **2 Datasets** tab for any video, or in card 1 for a video that has none yet) | read by every tab; nothing else stores it |
+| Run settings that work for a video: focus threshold, min chunk, min. territory area, border, mask widening | the same `processed/recordings/<original video>.json` (`chromas_run`) | filled into card 1 (Run CHROMAS) and card 5 (Measure areas again) |
+| Each tab's settings for a dataset | `processed/settings/<dataset>/<tab>.json` only | a tab with nothing saved uses its defaults |
+| Record of a download, an Analyse or a slice run | `processed/exports/<dataset>/<time>_<tab>/` (`settings.json` and the files) | snapshots: written once, never changed |
+| Data for a collaborator | made on request: `processed/shared/*.zip` (CSV, PNG, README, `settings.csv`) | a copy; make it again after a change |
+
+**Rules of thumb**
+- Change a value only where it lives (the dashboard does this for you): never edit a copy such as the database, a
+  snapshot or a shared zip.
+- To move a dataset to another computer, copy its `processed/chromas_export/<dataset>/` folder (and its `.zarr` if the
+  extra steps are needed), plus `processed/recordings/` and `processed/settings/<dataset>/`, then press **Load exported
+  results**.
+- Older places that held pixels per mm (a dataset's `calibration.json`, the value inside an Activation summary) are
+  no longer read; their values were checked and are in the recording files.
+- `processed/gl_chromatophore.duckdb` belongs to the Signal add-on (Part 2); it is made from the videos in `videos/` by
+  `main.py` and can be made again the same way.
+
 ## Saved parameters
 
 The dashboard saves its parameters as JSON (see `params_store.py`), each with what it describes:
@@ -376,17 +414,20 @@ The dashboard saves its parameters as JSON (see `params_store.py`), each with wh
 - **Pixels per mm belongs to the original recording**: `processed/recordings/<original video>.json`. Every dataset made
   from that video (cropped copies, re-runs) uses it, on every tab; a crop keeps the pixel size, and the dashboard finds
   a copy's original through its record in `processed/video_prep/`. Changing it keeps the earlier values in `history`.
-  A change is deliberate: typing a value only proposes it, with the old and new value and the datasets that share the
+  It is entered on the **2 Datasets** tab: in card 3, where you choose the **original video** (every video of the
+  CHROMAS data folder is listed with its value and how many datasets use it, including videos with no dataset yet), or
+  in card 1 for a video that has no value yet (saved when its run starts; a video that has one shows it read-only);
+  the Chromatophores, Activation and Advanced Analytics tabs only show it. A change is deliberate: typing a value only proposes it, with the old and new value and the datasets that share the
   video, and nothing changes until **Set** is pressed. Every open tab (and every other browser window of the dashboard)
   then shows the new value at once, and Activation results analysed with another value say so until analysed again
   (`ppm_control.py`).
 - **Each tab's current settings per dataset**: `processed/settings/<dataset>/<tab>.json` (Chromatophores, Activation,
-  Customized). Saved as you change them and restored when you choose the dataset again; **Reset to defaults** puts the
+  Advanced Analytics). Saved as you change them and restored when you choose the dataset again; **Reset to defaults** puts the
   defaults back (pixels per mm is not reset).
 - **A snapshot with every result**: `processed/exports/<dataset>/<date-time>_<tab>/settings.json` plus a copy of the
-  files, written on every download from the Customized tab and every **Analyse dataset** on the Activation tab. It
+  files, written on every download from the Advanced Analytics tab and every **Analyse dataset** on the Activation tab. It
   holds the exact values, the definitions in force (for example how duration is measured), pixels per mm and where it
-  came from, and the code version. Snapshots are never changed afterwards. The Customized tab's table also carries its
+  came from, and the code version. Snapshots are never changed afterwards. The Advanced Analytics tab's table also carries its
   settings in extra columns, so the numbers stay tied to their settings when the CSV is passed on.
 
 Every file has a `version` field so later versions of the dashboard can read older files.

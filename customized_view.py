@@ -1,4 +1,4 @@
-"""Customized tab: reports built for the Gilly lab on top of the CHROMAS areas.
+"""Advanced Analytics tab: reports built for the Gilly lab on top of the CHROMAS areas.
 
 Rate of area change (the "Derivatives" report)
     For each chosen chromatophore, the frame-by-frame rate of change of its area:
@@ -45,6 +45,7 @@ import chromas_view as chv
 import chromatophore_views as cv
 import params_store as ps
 from ppm_control import PpmControl
+import section_card as sc
 
 # Colours in the order of the lab's Derivatives figure (Igor Pro style), then more distinct ones.
 RATE_COLOURS = ['#ff0000', '#000000', '#00e000', '#ff40c0', '#ff8040', '#909090', '#ff80c0', '#4040ff', '#408000',
@@ -170,9 +171,9 @@ def _peak_order(dataset_id):
 
 
 def customized_panel(dataset_sel):
-    """The Customized tab for the dataset chosen in the sidebar."""
+    """The Advanced Analytics tab for the dataset chosen in the sidebar."""
     cells_sel = pn.widgets.MultiSelect(name='Chromatophores (fastest expansion first)', options=[], size=12, width=220)
-    ppm = PpmControl(dataset_sel, 'Customized tab')       # shared with every tab; changed only with its Set button
+    ppm = PpmControl(dataset_sel, 'Advanced Analytics tab', editable=False)       # read-only here: set on the Datasets tab
     rate_unit = pn.widgets.Select(name='Rate in', options=list(RATE_UNITS), value=RATE_UNITS[0], width=220)
     x_unit = pn.widgets.RadioButtonGroup(name='x axis', options=list(X_UNITS), value=X_UNITS[0],
                                          button_type='primary', button_style='outline', width=220)
@@ -246,7 +247,7 @@ def customized_panel(dataset_sel):
             return pn.pane.Markdown('*No areas for these chromatophores.*')
         note = None
         if unit != RATE_UNITS[2] and not ppm:
-            note = pn.pane.Alert('Type the **pixels per mm** to get mm²; until then the rate is in pixels.',
+            note = pn.pane.Alert('Set the **pixels per mm** on the **2 Datasets** tab to get mm²; until then the rate is in pixels.',
                                  alert_type='warning', sizing_mode='stretch_width')
             unit = RATE_UNITS[2]
         scale = 1.0 if unit == RATE_UNITS[2] else 1.0 / ppm ** 2
@@ -354,8 +355,7 @@ def customized_panel(dataset_sel):
         'How fast each chromatophore expands (above 0) and retracts (below 0), frame by frame: the change in its area '
         'from the frame before to the frame after, divided by 2 (a central difference, as Igor Pro\'s *Differentiate* '
         'and the lab\'s original *Derivatives* figure), in mm² per frame. Areas are CHROMAS\'s, converted with the '
-        'pixels per mm (the same box as on the Chromatophores tab: a crop keeps the pixel size, so use the original '
-        'video\'s value). Smoothing averages the areas over a few frames first; it lowers and widens the peaks, so '
+        'pixels per mm of the original video, set on the **2 Datasets** tab. Smoothing averages the areas over a few frames first; it lowers and widens the peaks, so '
         'leave it at 1 to match the original figure.', sizing_mode='stretch_width')
     controls = pn.Column(cells_sel, ppm.panel(), rate_unit, threshold,
                          pn.pane.Markdown('*Activation: the first frame whose rate is above this value, in the rate '
@@ -368,8 +368,34 @@ def customized_panel(dataset_sel):
                                           'activation frame.*',
                                           margin=(0, 5, 5, 10), width=220),
                          pn.pane.Markdown('**x axis**', margin=(6, 5, 0, 10)), x_unit,
-                         method, smooth, markers, reset_btn, saved_note, width=240)
-    return pn.Column(intro,
+                         method,
+                         pn.pane.Markdown('*Central difference: (A[f+1] - A[f-1]) / 2, the slope across the frames '
+                                          'before and after; matches Igor Pro and the original figure, smoother '
+                                          '(default).*\n\n*Forward difference: A[f+1] - A[f], the change to the '
+                                          'next frame; noisier, and activation, end and peak frames can come out '
+                                          'one frame earlier.*',
+                                          margin=(0, 5, 5, 10), width=220),
+                         smooth, markers, reset_btn, saved_note, width=240)
+    # the chromatophore map of the Chromatophores tab: a click adds a chromatophore to this graph and table (the list
+    # on the left follows, and the other way round); "Show only it" and "Clear graph" as there
+    def _map(ds):
+        if not ds:
+            return pn.pane.Markdown('')
+        exp = cv.export_dir(ds)
+        if not (exp / 'centroids.csv').exists():
+            return pn.pane.Markdown('*The map needs chromatophore positions: import the dataset again in the '
+                                    '**2 Datasets** tab.*')
+        try:
+            return cv.map_view(ds, cells_sel, None, ppm.param.value)
+        except Exception as exc:              # the report below still works without the map
+            return pn.pane.Alert(f'The map could not be drawn: {exc}', alert_type='warning')
+    map_card = sc.add_arrow(pn.Card(
+        pn.pane.Markdown('Click a chromatophore to add it to the graph and table below (click it again to take it '
+                         'out); drag a box to add several. **Show only it** replaces the selection; **Clear graph** '
+                         'empties it. The list on the left follows.', sizing_mode='stretch_width', max_width=900),
+        pn.bind(_map, dataset_sel), title='Map: click chromatophores to add them to the graph', collapsed=False,
+        sizing_mode='stretch_width'))
+    return pn.Column(intro, map_card,
                      pn.Row(controls, pn.Column(pn.bind(_report, dataset_sel, cells_sel, ppm.param.value, rate_unit, x_unit,
                                                         method, smooth, markers, threshold, neg_threshold),
                                                 sizing_mode='stretch_width'),

@@ -60,6 +60,16 @@ n_workers = 2                      # Dask workers for chromas run; each gets (me
 min_registration_points = 1        # chromas run --min-num-points-to-detect: round spots (10-1000 px, away from the edges)
                                    # registration needs to line the frames up. CHROMAS's default is 40; fewer points give a
                                    # rougher alignment, so check the territories on moving videos
+# The area step (territories), used by Run CHROMAS and by "Measure areas again"; values saved for a video win.
+min_territory_area = 200           # chromas area -cma (px): smaller territories are dropped (CHROMAS's default 200)
+border = 0                         # chromas area -rb (px): territories this close to the frame edge are dropped;
+                                   # 0 keeps them all, including chromatophores cut off by the frame edge (CHROMAS's
+                                   # default 40 dropped 9 of 85 chromatophores on the FASTEC recordings)
+mask_widening = 60                 # chromas area -cqd: dilation passes that join pigment into the "body"; only spots
+                                   # joined to its largest piece get territories. Each pass grows the pigment ~4.5 px on
+                                   # every side, so spots join across gaps under ~9 px per pass: ~90 px at CHROMAS's
+                                   # default 10 (dense skin), ~540 px at 60 (sparse skin; FASTEC 000005: 67 of the 74
+                                   # numbered chromatophores measured with 200 / 0 / 60)
 weights = "models/sepia_2classes_fcn_resnet50.pth"   # network for the neuralnet method (relative to this project;
                                    # stored with Git LFS). Missing or not downloaded: the copy in <home>/model_weights/ is used
 

@@ -163,9 +163,12 @@ def _recording_file(recording):
 
 
 def px_per_mm(dataset):
-    """(pixels per mm, where it came from) for a dataset; (0.0, '') when unknown.  Looks in the recording's file,
-    then in the dataset's own calibration.json (written by the dashboard before recordings were shared), then in its
-    Activation analysis settings."""
+    """(pixels per mm, where it came from) for a dataset; (0.0, '') when unknown.
+
+    The ONLY place it is kept is the original recording's file, processed/recordings/<video>.json (one value per video,
+    shared by every dataset made from it).  Older places - a dataset's calibration.json and the value inside an
+    Activation summary - are no longer read: their values were checked and are already in the recording files (the
+    summary still records the value its analysis used, which the Activation tab compares with this one)."""
     if not dataset:
         return 0.0, ''
     rec = recording_of(dataset)
@@ -173,40 +176,64 @@ def px_per_mm(dataset):
         d = _read(_recording_file(rec['recording'])) or {}
         if d.get('px_per_mm'):
             return float(d['px_per_mm']), f"recording {rec['recording']}"
-    d = _read(EXPORT_DIR / str(dataset) / 'calibration.json') or {}
-    if d.get('px_per_mm'):
-        return float(d['px_per_mm']), f'dataset {dataset} (calibration.json)'
-    s = _read(ACTIVATION_DIR / str(dataset) / 'summary.json') or {}
-    v = s.get('px_per_mm') or (s.get('settings') or {}).get('px_per_mm')
-    if v:
-        return float(v), f'Activation analysis of {dataset}'
     return 0.0, ''
 
 
-def set_px_per_mm(dataset, value, by='dashboard'):
-    """Store pixels per mm for the dataset's recording (every dataset from that video then uses it).  The earlier
-    value stays in the file's history.  Falls back to the dataset's calibration.json when its video is unknown."""
+def px_per_mm_of_recording(recording):
+    """(pixels per mm, where it came from) saved for an original video; (0.0, '') when unknown."""
+    if not recording:
+        return 0.0, ''
+    d = _read(_recording_file(recording)) or {}
+    return (float(d['px_per_mm']), f'recording {recording}') if d.get('px_per_mm') else (0.0, '')
+
+
+def set_px_per_mm_recording(recording, value, by='dashboard', dataset=None):
+    """Store pixels per mm for an original video (every dataset from it uses it, existing and future ones).  The
+    earlier value stays in the file's history."""
     value = float(value or 0)
-    rec = recording_of(dataset)
-    if not rec:
-        if dataset and (EXPORT_DIR / str(dataset)).is_dir():
-            _write(EXPORT_DIR / str(dataset) / 'calibration.json',
-                   {'version': SCHEMA_VERSION, 'px_per_mm': value, 'set_utc': now_utc()})
-            _notify(dataset, None, value)
-        return
-    path = _recording_file(rec['recording'])
+    if not recording:
+        return False
+    path = _recording_file(recording)
     old = _read(path) or {}
     if old.get('px_per_mm') is not None and float(old['px_per_mm']) == value:
-        return
+        return True
     history = list(old.get('history', []))
     if old.get('px_per_mm') is not None:
         history.append({'px_per_mm': old['px_per_mm'], 'set_utc': old.get('set_utc'), 'set_from': old.get('set_from')})
-    _write(path, {'version': SCHEMA_VERSION, 'recording': rec['recording'], 'px_per_mm': value, 'set_utc': now_utc(),
-                  'set_from': f'{by}, dataset {dataset}',
+    _write(path, {**old, 'version': SCHEMA_VERSION, 'recording': recording, 'px_per_mm': value, 'set_utc': now_utc(),
+                  'set_from': f'{by}' + (f', dataset {dataset}' if dataset else ''),
                   'note': 'Pixels per mm of the original video. Crops keep the pixel size, so every cropped copy and '
                           'every CHROMAS dataset made from this video uses this value.',
                   'history': history})
-    _notify(dataset, rec['recording'], value)
+    _notify(dataset, recording, value)
+    return True
+
+
+def set_px_per_mm(dataset, value, by='dashboard'):
+    """Store pixels per mm for the dataset's recording (every dataset from that video then uses it).  Returns False
+    (and stores nothing) when the dataset's video is unknown."""
+    rec = recording_of(dataset)
+    if not rec:
+        return False
+    return set_px_per_mm_recording(rec['recording'], value, by, dataset)
+
+
+def known_recordings(video_names=()):
+    """Original videos, for choosing one to set pixels per mm: the originals of `video_names` (e.g. the videos in the
+    CHROMAS data folder), every video with a recording file, and every dataset's original.  Sorted by name."""
+    names = {recording_of_video(v) for v in video_names if v}
+    if RECORDINGS_DIR.is_dir():
+        for f in RECORDINGS_DIR.glob('*.json'):
+            d = _read(f) or {}
+            if d.get('recording'):
+                names.add(d['recording'])
+    if EXPORT_DIR.is_dir():
+        for p in EXPORT_DIR.iterdir():
+            if p.is_dir():
+                r = recording_of(p.name)
+                if r:
+                    names.add(r['recording'])
+    return sorted(n for n in names if n)
 
 
 # ── 2. current settings of a tab ────────────────────────────────────────────────
@@ -253,3 +280,47 @@ def snapshot(dataset, tab, values, files=None, definitions=None, extra=None):
     for name, text in (files or {}).items():
         (folder / _safe(name)).write_text(text, encoding='utf-8')
     return folder
+
+
+# ── CHROMAS run settings per original video ─────────────────────────────────────
+# The focus threshold, minimum chunk and area-step settings that work for a video (a short clip needs a smaller
+# minimum chunk; sparse skin needs more mask widening), kept in
+# the original recording's file with pixels per mm, so its cropped copies get them too.  The Run CHROMAS form fills
+# them in when the video is chosen and saves them when a run starts.
+RUN_KEYS = ('focus_threshold', 'min_chunk_frames',
+            # CHROMAS's area step (territories): mask widening = dilation passes (-cqd; 1 pass ~ 4.5 px), border (-rb, px),
+            # minimum territory area (-cma, px)
+            'mask_widening', 'border', 'min_territory_area')
+
+
+def recording_of_video(video):
+    """Original recording's file name for a video file name or path (a Video-tab copy maps to its original)."""
+    if not video:
+        return None
+    name = Path(str(video).replace('\\', '/')).name
+    original, _ = _original_of_copy(name)
+    return original or name
+
+
+def run_settings(video):
+    """({focus_threshold, min_chunk_frames} saved for the video's recording, or {}, the recording name)."""
+    rec = recording_of_video(video)
+    if not rec:
+        return {}, None
+    d = (_read(_recording_file(rec)) or {}).get('chromas_run') or {}
+    return {k: d[k] for k in RUN_KEYS if d.get(k) is not None}, rec
+
+
+def save_run_settings(video, values, by='Run CHROMAS form'):
+    rec = recording_of_video(video)
+    if not rec:
+        return
+    path = _recording_file(rec)
+    old = _read(path) or {}
+    prev = old.get('chromas_run') or {}
+    run = {**{k: prev[k] for k in RUN_KEYS if prev.get(k) is not None},
+           **{k: values[k] for k in RUN_KEYS if values.get(k) is not None}}
+    if {k: prev.get(k) for k in RUN_KEYS if k in run} == run:
+        return
+    _write(path, {**old, 'version': SCHEMA_VERSION, 'recording': rec,
+                  'chromas_run': {**run, 'set_utc': now_utc(), 'set_from': by}})

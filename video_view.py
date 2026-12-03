@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import panel as pn
+import section_card as sc
 from bokeh.models import BoxAnnotation, BoxSelectTool, ColumnDataSource, CustomJS, Range1d
 from bokeh.plotting import figure
 
@@ -470,8 +471,8 @@ def video_panel():
                          'unsure, press **Show 4 frames**, which shows four times from start to end, then set the best time here. '
                          'It does not change the copy, which keeps every frame unless you set Start and Length.',
                          sizing_mode='stretch_width'),
-        pn.Card(pn.pane.Markdown(vp.CROP_ADVICE, sizing_mode='stretch_width'), title='Recommendations for cropping',
-                collapsed=False, sizing_mode='stretch_width'),
+        sc.add_arrow(pn.Card(pn.pane.Markdown(vp.CROP_ADVICE, sizing_mode='stretch_width'), title='Recommendations for cropping',
+                collapsed=False, sizing_mode='stretch_width')),
         pn.Row(name_in, crf_in, start_in, len_in),
         pn.pane.Markdown('**Clicking copy (for a lookup table).** CHROMAS shows only the first frame of a video to click colours on. '
                          '**Make clicking copy at the preview time** makes a copy whose first frame is the frame at the preview time, '

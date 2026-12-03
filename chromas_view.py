@@ -27,6 +27,7 @@ import lookup_picker as lp
 import chromatophore_views as cv
 import params_store as ps
 from ppm_control import PpmControl
+import section_card as sc
 from replay_view import cell_colour
 import dataset_state
 
@@ -130,7 +131,68 @@ def run_form():
                                   value=st['method'], width=420)
     focus_in = pn.widgets.FloatInput(name='Focus threshold', value=st['focus_threshold'], step=0.005, width=140)
     minchunk_in = pn.widgets.IntInput(name='Min chunk (frames)', value=st['min_chunk_frames'], step=10, start=10, width=140)
+    # the area step of the run (territories): shown and changeable before the run; project defaults, or the video's
+    # saved values (the same three as card 5, Measure areas again)
+    a0 = st['area']
+    minarea_in = pn.widgets.IntInput(name=f'Min. territory area (px; default {a0["min_territory_area"]})',
+                                     value=a0['min_territory_area'], start=1, step=10, width=220)
+    border_in = pn.widgets.IntInput(name=f'Border (px; default {a0["border"]})', value=a0['border'], start=0, step=5,
+                                    width=160)
+    widen_in = pn.widgets.IntInput(name=f'Mask widening (passes; default {a0["mask_widening"]})',
+                                   value=a0['mask_widening'], start=1, step=1, width=210)
+    AREA_IN = {'min_territory_area': minarea_in, 'border': border_in, 'mask_widening': widen_in}
+    # pixels per mm of the chosen video's ORIGINAL: shown read-only when the video already has one (changing it is
+    # done in card 3, which says how many datasets it affects); a box to type it when the video has none yet, saved
+    # when the run starts
+    px_note = pn.pane.Markdown('', sizing_mode='stretch_width', max_width=sc.HELP_WIDTH, margin=(8, 10, 0, 10))
+    px_in = pn.widgets.FloatInput(name='Pixels per mm (of the original video; optional)', value=0.0, start=0.0,
+                                  step=1.0, width=260, visible=False)
+
+    def _px_show(*_):
+        video = video_in.value.strip()
+        rec = ps.recording_of_video(video) if video else None
+        v = ps.px_per_mm_of_recording(rec)[0] if rec else 0.0
+        if not rec:
+            px_note.object, px_in.visible = '', False
+        elif v:
+            n = len(ps.datasets_of_recording(rec))
+            px_note.object = (f'**Pixels per mm:** {v:.10g} (of `{rec}`; used by {n} dataset{"s" if n != 1 else ""}; '
+                              'change it in card 3).')
+            px_in.visible = False
+        else:
+            px_note.object = (f'**Pixels per mm:** not set for `{rec}` yet. Type it here to save it when the run '
+                              'starts (optional: until it is set, areas and distances stay in pixels).')
+            px_in.value, px_in.visible = 0.0, True
+
+    class _PxFollow:                       # card 3 (or another window) changed a value: show the new one
+        def changed(self, dataset, recording, value):
+            doc = pn.state.curdoc
+            if doc is not None:
+                doc.add_next_tick_callback(_px_show)
+            else:
+                _px_show()
+    px_note._follow = _PxFollow()          # kept alive with the page (params_store holds it weakly)
+    ps.subscribe(px_note._follow.changed)
     gpu_in = pn.widgets.Checkbox(name='Use GPU', value=False)
+    # focus threshold and minimum chunk that work for a video are kept per original recording (params_store) and
+    # filled in when the video is chosen; a run saves the values it used
+    run_note = pn.pane.Markdown('', sizing_mode='stretch_width', max_width=sc.HELP_WIDTH, margin=(0, 10))
+
+    def _video_settings(*_):
+        saved, rec = ps.run_settings(video_in.value.strip()) if video_in.value.strip() else ({}, None)
+        for k, w in AREA_IN.items():                  # the video's saved value, else the project default
+            w.value = int(saved.get(k, st['area'][k]))
+        if saved:
+            focus_in.value = float(saved.get('focus_threshold', focus_in.value))
+            minchunk_in.value = int(saved.get('min_chunk_frames', minchunk_in.value))
+            run_note.object = (f'*Saved for **{rec}**, filled in: focus threshold, min chunk and the area settings '
+                               '(change them if needed; the values a run uses are kept for the video).*')
+        else:
+            focus_in.value, minchunk_in.value = st['focus_threshold'], st['min_chunk_frames']
+            run_note.object = (f'*Project defaults (nothing saved for **{rec}** yet; the values of its first run '
+                               'are kept for next time).*' if rec else '')
+    video_in.param.watch(_video_settings, 'value')
+    video_in.param.watch(_px_show, 'value')
     _torch = cb.torch_build(st)
     _gpu = {'checked': True, 'found': None}
     if _torch is not None and not _torch['cuda']:
@@ -193,6 +255,8 @@ def run_form():
     stop_btn = pn.widgets.Button(name='Stop', button_type='danger', visible=False, width=90)
     log_view = pn.widgets.TextAreaInput(value='', disabled=True, height=200, sizing_mode='stretch_width',
                                         name='CHROMAS output (last 40 lines, newest first)')
+    progress = pn.Column(pn.Row(job_text, stop_btn, sizing_mode='stretch_width', align='center'), job_bar, status,
+                         sizing_mode='stretch_width', margin=0)
 
     def _weights_visible(*_):
         weights_in.visible = method_in.value != 'lookup'       # lookup takes its colours from the colour picker below
@@ -201,7 +265,7 @@ def run_form():
     method_in.param.watch(_weights_visible, 'value')
     _weights_visible()
 
-    def _work(video, method, focus, gpu, weights, new_lookup, name, minchunk=None):
+    def _work(video, method, focus, gpu, weights, new_lookup, name, minchunk=None, area=None):
         def log(line):
             with _job_lock:
                 _job['log'].append(line)
@@ -209,7 +273,8 @@ def run_form():
                     _job['cmd'] = line                   # the step running now, even after many output lines
         try:
             name = cb.run_and_import(video, name=name or None, method=method, focus_threshold=focus, gpu=gpu,
-                                     weights=weights or None, log=log, new_lookup=new_lookup, min_chunk_frames=minchunk)
+                                     weights=weights or None, log=log, new_lookup=new_lookup, min_chunk_frames=minchunk,
+                                     area=area)
             _job['status'] = (f'Done: dataset "{name}" is loaded and chosen in the sidebar. See it in the '
                               'Chromatophores tab; the Activation tab analyses its events, neighbour coupling and waves.')
             dataset_state.bump(select=name)
@@ -220,9 +285,21 @@ def run_form():
         finally:
             _job['running'] = False
 
+    # the run's progress (bar, clock, Stop, result) is shown under the button that started it: 1a or 1b
+    run_slots = {'1a': pn.Column(sizing_mode='stretch_width', margin=0),
+                  '1b': pn.Column(sizing_mode='stretch_width', margin=0)}
+    started_from = {'where': '1b'}
+
+    def _place_progress(where):
+        started_from['where'] = where
+        for k, slot in run_slots.items():
+            slot.objects = [progress] if k == where else []
+
     def _start(_):
         if _job['running']:
             return
+        if _ is not None:                     # the 1b button (the colour picker calls _start(None) for 1a)
+            _place_progress('1b')
         if not video_in.value.strip():
             with _job_lock:
                 _job['status'] = 'Failed: enter a video first.'
@@ -236,10 +313,17 @@ def run_form():
             _job.update(running=True, log=[], status='Running CHROMAS. A long video can take hours; this page stays usable.',
                         started=time.time(), stopping=False, cmd='')
         cb.clear_stop()
+        if px_in.visible and float(px_in.value or 0) > 0:     # a new video's scale, typed in card 1
+            ps.set_px_per_mm_recording(ps.recording_of_video(video_in.value.strip()), float(px_in.value),
+                                       by='Run CHROMAS form (card 1)')
+        ps.save_run_settings(video_in.value.strip(), {**{k: int(w.value) for k, w in AREA_IN.items()},
+                                                      'focus_threshold': float(focus_in.value),
+                                                      'min_chunk_frames': int(minchunk_in.value or 100)})
         poller()
         threading.Thread(target=_work, daemon=True,
                          args=(video_in.value.strip(), method_in.value, float(focus_in.value), gpu_in.value,
-                             weights, new_lookup, name_in.value.strip(), int(minchunk_in.value or 100))).start()
+                             weights, new_lookup, name_in.value.strip(), int(minchunk_in.value or 100),
+                             {k: int(w.value) for k, w in AREA_IN.items()})).start()   # the area settings shown
 
     run_btn.on_click(_start)
 
@@ -257,6 +341,7 @@ def run_form():
         """Start a run with a table made in the colour picker (the model file box is only used for this call)."""
         if _job['running']:
             return 'A CHROMAS run is already going. Wait for it to finish.'
+        _place_progress('1a')
         method_in.value = 'lookup'
         weights_in.value = str(table_path)
         _start(None)                            # reads the form at once
@@ -264,9 +349,13 @@ def run_form():
         return None
 
     picker = lp.ColourPicker(video_in, on_run=_run_with_table, name_in=name_in)
-    picker_card = pn.Card(picker.panel, title='Choose the lookup colours here, with a live preview (recommended)',
-                          collapsed=False, sizing_mode='stretch_width')
-    window_note = pn.pane.Markdown(
+    # 1a: the new method (colours chosen in the dashboard, with a preview); 1b: the original (CHROMAS's own window)
+    picker_card = sc.card('1a', 'Run CHROMAS on a video',
+                          'Choose the lookup colours here on any frame, with a live preview, then press **Use these '
+                          'colours and run CHROMAS**. Every background click counts as background.',
+                          picker.panel, run_slots['1a'], kind='new', nested=True,
+                          tag=('new method · recommended', '#E6F1FB', '#0C447C'))
+    window_note = sc.help_text(
         'CHROMAS opens its own window on the **first frame** of the video, as it does by itself (this project no longer '
         'changes the frame). Click the **background first, then at least one chromatophore**, then press Q. Only the '
         'first click is background: any later click is a chromatophore class. **Run CHROMAS** with lookup works as `chromas run` '
@@ -274,18 +363,23 @@ def run_form():
         'as lookup_table.npz in its output folder (replaced by the next run) and inside the dataset; this project keeps a '
         'copy with the dataset\'s export (processed/chromas_export/<name>/lookup_table.npz). A run '
         'never replaces an existing dataset: if the name is taken, it stops before the window opens and suggests a free '
-        'name. To choose the colours on any frame, with a preview and with all '
-        'background clicks counted as background, use the panel above.', sizing_mode='stretch_width')
-    window_card = pn.Card(window_note, title='Or let CHROMAS open its own clicking window', collapsed=True,
-                          sizing_mode='stretch_width')
+        'name. **Neuralnet** and **randomforest** runs start here too (they need no colours; give the model file above '
+        'the button).')
+    window_card = sc.card('1b', 'Run CHROMAS', 'Same as running `chromas run` yourself: CHROMAS opens its own '
+                          'clicking window for lookup.', window_note, pn.Row(weights_in), pn.Row(run_btn), run_slots['1b'],
+                          kind='plain', nested=True, collapsed=True,
+                          tag=('original method', '#F1EFE8', '#444441'))
 
-    train_card = pn.pane.Markdown(
+    train_card = sc.help_text(
         'To train a **random forest** or fine-tune the **neural network** on your own painted frames, use the '
-        '**7 Training** tab: its last step puts the trained model in the *Model file* box here and chooses the method.',
-        sizing_mode='stretch_width')
+        '**7 Training** tab: its last step puts the trained model in the *Model file* box in 1b and chooses the method.')
 
     def _cards_visibility(*_):
-        picker_card.visible = window_card.visible = method_in.value == 'lookup'
+        lookup = method_in.value == 'lookup'
+        picker_card.visible = lookup                  # the colour picker is for lookup only
+        sc.set_open(window_card, not lookup)          # 1b: closed under lookup, open for neuralnet / randomforest
+        if not _job['running']:                       # the progress goes with the run button that is shown
+            _place_progress('1a' if lookup else '1b')
         train_card.visible = method_in.value in ('randomforest', cb.RF_KEEP_SMALL, 'neuralnet')
     method_in.param.watch(_cards_visibility, 'value')
     _cards_visibility()
@@ -346,24 +440,34 @@ def run_form():
     setup_note = (pn.pane.Alert('CHROMAS is not set up: ' + '; '.join(problems), alert_type='warning',
                                 sizing_mode='stretch_width') if problems else
                   pn.pane.Markdown(f'CHROMAS found in `{st["home"]}`. Videos go in `{st["data_dir"]}`.'))
-    return pn.Column(pn.pane.Markdown('### Run CHROMAS on a video'), setup_note,
-                     pn.Row(video_in, pn.Column(pn.Spacer(height=22), refresh_videos_btn), name_in, method_in, focus_in, minchunk_in, pn.Column(pn.Spacer(height=22), gpu_in)),
-                     pn.pane.Markdown(
-                         'A file name is looked for in the CHROMAS data folder, `videos/` and `examples/<name>/`; '
-                         '`.mp4` may be left off. **Lookup** labels pixels by colour, so it needs colours from this '
-                         'video: choose them with the colour picker below (with a preview), or **Run CHROMAS** opens '
-                         'CHROMAS\'s own window, where you click the **background first, then at least one '
-                         'chromatophore**, then press Q (every run, as `chromas run` does). '
-                         '**Neuralnet** needs no clicks: it uses the supplied network, or one you fine-tuned, given in the '
-                         'box below. **Randomforest** needs the model file you trained, in the box below; *randomforest (CHROMAS clean-up)* '
-                         'is CHROMAS as it is, *randomforest, keep small chromatophores* is a **squid-project modification**: '
-                         'the same CHROMAS run, but the clean-up after the forest removes only specks under 4 px instead of '
-                         'everything narrower than about 5 px, so relaxed chromatophores are kept (recorded with the dataset). The forest and the '
-                         'network are trained in the **7 Training** tab.', sizing_mode='stretch_width'),
-                     pn.Row(weights_in),
-                     picker_card, window_card, train_card,
-                     pn.Row(run_btn, job_text, stop_btn, sizing_mode='stretch_width', align='center'), job_bar,
-                     status, log_view, sizing_mode='stretch_width')
+    shared_help = sc.help_text(
+        'These settings apply to both ways of running, **1a** and **1b**.\n\n'
+        '**Video**\n'
+        '- A file name is looked for in the CHROMAS data folder, `videos/` and `examples/<name>/`; `.mp4` may be left off.\n'
+        '- The values saved for a video (focus threshold, min chunk and the three area settings) are filled in when '
+        'it is chosen.\n\n'
+        '**Segmentation methods**\n'
+        '- **Lookup** labels pixels by colour, so it needs colours from this video: choose them in **1a** (with a '
+        'preview), or **1b** opens CHROMAS\'s own window: click the **background first**, then at least one '
+        '**chromatophore**, then press Q (every run, as `chromas run` does).\n'
+        '- **Neuralnet** needs no clicks: it uses the supplied network, or one you fine-tuned, given in the model '
+        'file box in 1b.\n'
+        '- **Randomforest (CHROMAS clean-up)** is CHROMAS as it is; it needs the model file you trained.\n'
+        '- **Randomforest, keep small chromatophores** is a **squid-project modification**: the same run, but the '
+        'clean-up after the forest removes only specks under 4 px instead of everything narrower than about 5 px, so '
+        'relaxed chromatophores are kept (recorded with the dataset).\n\n'
+        'The forest and the network are trained in the **7 Training** tab.')
+    output_card = sc.add_arrow(pn.Card(log_view, title='CHROMAS output (last 40 lines, newest first)', collapsed=True,
+                                       sizing_mode='stretch_width', header_background='#f6f6f4', margin=(8, 0)))
+    return sc.card(1, 'Run CHROMAS', 'Segment, track and measure a new video.', setup_note,
+                   pn.Row(video_in, pn.Column(pn.Spacer(height=22), refresh_videos_btn), name_in, method_in, focus_in,
+                          minchunk_in, pn.Column(pn.Spacer(height=22), gpu_in)),
+                   px_note, pn.Row(px_in),
+                   pn.Row(minarea_in, border_in, widen_in,
+                          pn.pane.Markdown('*Area step (territories): mask widening joins spread-out chromatophores '
+                                           'into the skin CHROMAS measures; see card 5.*', margin=(28, 10, 0, 10),
+                                           styles={'color': '#5f5e5a'})),
+                   run_note, shared_help, picker_card, window_card, train_card, output_card, kind='setup')
 
 
 def _in_db(dataset_id):
@@ -380,7 +484,7 @@ def chromas_panel(dataset_sel):
     relative = pn.widgets.Checkbox(name='Relative change (area / median - 1)', value=False)
     units = pn.widgets.RadioButtonGroup(name='Area in', options=list(cv.AREA_UNITS), value=cv.AREA_UNITS[0],
                                         button_type='primary', button_style='outline', width=200)
-    ppm = PpmControl(dataset_sel, 'Chromatophores tab', width=200)   # shared with every tab; changed with Set
+    ppm = PpmControl(dataset_sel, 'Chromatophores tab', width=200, editable=False)   # read-only here: set on the Datasets tab
     ppm_state = {'loading': False}
     time_units = pn.widgets.RadioButtonGroup(name='Time in', options=list(TIME_UNITS), value=TIME_UNITS[0],
                                              button_type='primary', button_style='outline', width=200)
@@ -457,8 +561,8 @@ def chromas_panel(dataset_sel):
         with _timing('areas plot'):
             plot = _areas_plot(dataset_id, cells, rel, unit, ppm, tunit or TIME_UNITS[0])
         if unit == cv.AREA_UNITS[1] and not ppm and not rel:
-            return pn.Column(pn.pane.Alert('Type the **pixels per mm** to show the areas in mm²; until then they are in '
-                                           'pixels.', alert_type='warning', sizing_mode='stretch_width'), plot,
+            return pn.Column(pn.pane.Alert('Set the **pixels per mm** on the **2 Datasets** tab to show the areas in mm²; until '
+                                           'then they are in pixels.', alert_type='warning', sizing_mode='stretch_width'), plot,
                              sizing_mode='stretch_width')
         return plot
 
@@ -485,6 +589,11 @@ def chromas_panel(dataset_sel):
                                                      ('area (mm²)' if in_mm2 else 'area (px)'))] + hover,
                                        label=f'#{c}').opts(
                     line_width=1.5, color=cell_colour(cells, c), tools=['hover'], hover_mode='vline'))   # colours as in the flowers and the replay
+        if not curves:
+            # none of the chosen chromatophores is in this dataset: happens for a moment when the sidebar switches to
+            # another dataset (its saved settings redraw the plot before the list holds its chromatophores); an empty
+            # overlay would raise "could not plot any Elements"
+            return pn.pane.Markdown('*Choose chromatophores of this dataset in the list or on the map.*')
         plot = hv.Overlay(curves).opts(height=340, responsive=True, tools=['hover'],
                                        xlabel='frame in the video' if in_frames else 'time in the video (s)',
                                        ylabel=ylab, legend_position='right',
@@ -554,15 +663,15 @@ def chromas_panel(dataset_sel):
     def _lazy(title, make):
         """A collapsed panel that builds its content the first time it is opened (make() returns the content, which then
         follows the dataset selector).  Panels that stay closed cost nothing."""
-        card = pn.Card(pn.pane.Markdown('*Open this panel to draw it.*'), title=title, collapsed=True,
-                       sizing_mode='stretch_width')
+        card = sc.add_arrow(pn.Card(pn.pane.Markdown('*Open this panel to draw it.*'), title=title, collapsed=True,
+                                    sizing_mode='stretch_width'))
         built = []
 
-        def _open(event):
-            if not event.new and not built:
+        def _open(opened):
+            if opened and not built:
                 built.append(True)
-                card[:] = [make()]
-        card.param.watch(_open, 'collapsed')
+                sc.set_content(card, [make()])
+        sc.watch_open(card, _open)
         return card
 
     view = pn.Column(

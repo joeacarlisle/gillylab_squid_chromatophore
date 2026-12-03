@@ -8,6 +8,8 @@ Each dataset in a package holds:
                    files on disk are not changed), territories_coloured.png (territories in colour, numbered, for viewing) and
                    territories.png (the same map as data: pixel value = chromatophore number)
     dataset_info.csv  how the dataset was made (video, frame rate, method, focus threshold, ...), as setting,value rows
+    settings.csv   the dashboard settings saved for the dataset (pixels per mm of its video and every tab's settings), as
+                   tab,setting,value,meaning,saved_utc rows
     README.md      what every file and column means, units and the traps (area 0 = not found, pixels not mm²)
 A package of several datasets has a folder per dataset, plus datasets.csv (one row per dataset) and one README.md.
 Only CSV, PNG and README files go in: no .zarr, lookup tables, videos or database.
@@ -23,6 +25,7 @@ import pandas as pd
 
 import chromas_activation as ca
 import chromas_bridge as cb
+import params_store as ps
 
 SHARE_DIR = cb.PROCESSED_DIR / 'shared'
 PICTURES = ('overlay.png', 'territories.png')
@@ -110,8 +113,9 @@ FILES = {
 
 TRAPS = """## Before you start
 
-- **Areas are in pixels**, not mm²: CHROMAS does not know the scale (see `pixels_per_mm` in `dataset_info.csv`; empty =
-  unknown). Area in mm² = pixels / (pixels per mm)².
+- **Areas are in pixels**, not mm²: CHROMAS does not know the scale. `pixels_per_mm` in `dataset_info.csv` (and in
+  `settings.csv`) is the scale of the original video, the value the dashboard used on every tab; empty = unknown, and
+  `pixels_per_mm_source` says where it came from. Area in mm² = pixels / (pixels per mm)².
 - **An area of 0 means the chromatophore was not found in that frame**, not that it was fully contracted. Leave those
   out of averages (treat them as missing).
 - **Chromatophore numbers belong to this dataset only.** Another CHROMAS run of the same video numbers them afresh.
@@ -161,6 +165,7 @@ def dataset_info(name, db=None):
         a = pd.read_csv(exp / 'areas.csv', usecols=['chromatophore', 'area'])
         measured = int((a.groupby('chromatophore')['area'].max() > 0).sum())
     s = summ.get('settings', {})
+    ppm, ppm_src = ps.px_per_mm(name)        # the original video's value (the one every tab uses)
     rows = [('dataset', name), ('original_video', attrs.get('original_video', '')),
             ('chromas_result', info.get('dataset', '')), ('segmentation_method', db.get('method') or 'unknown'),
             ('segmentation_postprocess', run.get('segmentation_postprocess', '') or 'as in CHROMAS (unmodified)'),
@@ -169,7 +174,7 @@ def dataset_info(name, db=None):
             ('chromatophores_measured', measured), ('focus_threshold', attrs.get('focus_threshold', '')),
             ('min_chunk_frames', attrs.get('min_chunk_duration', '')),
             ('imported_utc', db.get('imported_utc') or ''), ('areas_measured_utc', run.get('areas_utc', '')),
-            ('pixels_per_mm', s.get('px_per_mm') or summ.get('px_per_mm') or ''),
+            ('pixels_per_mm', ppm or ''), ('pixels_per_mm_source', ppm_src if ppm else 'unknown'),
             ('analysed', 'yes' if summ else 'no')]
     if summ:
         rows += [('activation_events', summ.get('events', '')),
@@ -181,12 +186,89 @@ def dataset_info(name, db=None):
     return rows
 
 
+# settings.csv: what each saved setting means (tab -> setting -> meaning)
+SETTING_MEANINGS = {
+    'video': {
+        'pixels_per_mm': 'pixels per mm of the original video; every dataset made from that video uses it (a crop keeps '
+                         'the pixel size). Area in mm2 = pixels / (pixels per mm)^2',
+        'pixels_per_mm_source': 'where the value comes from (the recording file, or an older per-dataset value)',
+        'recording': 'the original video', 'analysed_video': 'the file CHROMAS ran on (a cropped copy or the original)',
+        'copy_crop': 'crop of the copy in the original video: x y width height (pixels)'},
+    'chromatophores': {
+        'relative': 'areas shown as relative change from rest (True) or as areas (False)',
+        'area_unit': 'unit of the area plot', 'time_unit': 'x axis of the area plot (seconds or frames)'},
+    'activation': {
+        'config': 'settings file the values started from', 'roi': 'region analysed: x y width height in master-frame '
+        'pixels (empty = whole frame)',
+        'onset_z': 'an event starts when a chromatophore expands faster than this many times its own noise',
+        'min_amplitude': 'an event counts only if it grows by at least this share of its resting size',
+        'max_lag_s': 'longest delay (s) between neighbouring onsets for them to be linked into a wave',
+        'coincidence_s': 'two onsets this close (s) count as happening together',
+        'neighbour_factor': 'neighbour links longer than this many times the median link are dropped',
+        'noise_from': 'where the noise for onset_z is measured: rest (quietest frames) or all frames',
+        'px_per_mm': 'pixels per mm used by this analysis'},
+    'customized': {
+        'cells': 'chromatophores shown in the derivative report',
+        'rate_unit': 'unit of the rate of area change', 'x_unit': 'x axis (frames or seconds)',
+        'method': 'rate = central difference (A[f+1] - A[f-1]) / 2 (Igor Pro Differentiate), or forward difference '
+                  'A[f+1] - A[f]',
+        'smooth': 'areas averaged over this many frames before the rate (1 = none)',
+        'markers': 'activation and end frames marked on the plot',
+        'activation_threshold': 'Activation Threshold: the activation frame is the first frame whose rate is greater '
+                                'than this',
+        'retraction_threshold': 'Retraction Threshold (used as negative): the end frame is the frame after the last '
+                                'frame whose rate is below minus this; duration = end frame - activation frame'},
+    'slice': {k: f'motion-marker limit for the slice step ({flag}): {text}'
+              for k, (flag, _d, text) in cb.SLICE_OPTIONS.items()},
+}
+SETTING_TABS = ('chromatophores', 'activation', 'customized', 'slice')
+# the tab names people see in the dashboard (the saved files keep the internal names: customized.json, slice.json)
+TAB_LABELS = {'video': 'Pixels per mm (Datasets tab)', 'chromatophores': 'Chromatophores',
+              'activation': 'Activation', 'customized': 'Advanced Analytics',
+              'slice': 'Datasets (motion-marker limits)'}
+
+
+def _setting_text(v):
+    if v is None:
+        return ''
+    if isinstance(v, (list, tuple)):
+        return ' '.join(str(x) for x in v)
+    return str(v)
+
+
+def settings_rows(name):
+    """(tab, setting, value, meaning, saved_utc) rows: pixels per mm of the dataset's video and the settings saved for
+    the dataset on each tab (processed/settings/<dataset>/<tab>.json).  A tab with nothing saved has no rows; the
+    Activation settings fall back to those of its last analysis."""
+    rows = []
+    mean = SETTING_MEANINGS
+    ppm, src = ps.px_per_mm(name)
+    rec = ps.recording_of(name) or {}
+    rec_file = ps._read(ps._recording_file(rec['recording'])) if rec.get('recording') else None
+    set_utc = (rec_file or {}).get('set_utc', '')
+    rows.append((TAB_LABELS['video'], 'pixels_per_mm', ppm or '', mean['video']['pixels_per_mm'], set_utc))
+    rows.append((TAB_LABELS['video'], 'pixels_per_mm_source', src or 'unknown', mean['video']['pixels_per_mm_source'], set_utc))
+    for k, key in (('recording', 'recording'), ('analysed_video', 'analysed'), ('copy_crop', 'copy_crop')):
+        if rec.get(key):
+            rows.append((TAB_LABELS['video'], k, rec[key], mean['video'][k], ''))
+    for tab in SETTING_TABS:
+        d = ps._read(ps.SETTINGS_DIR / ps._safe(name) / f'{tab}.json') or {}
+        values, saved = d.get('values') or {}, d.get('saved_utc', '')
+        if not values and tab == 'activation':
+            summ = _read_json(ca.OUT_DIR / name / 'summary.json')
+            values = {k: v for k, v in (summ.get('settings') or {}).items() if k in mean['activation']}
+            saved = summ.get('created_utc', '') or 'from the last analysis'
+        for k, v in values.items():
+            rows.append((TAB_LABELS[tab], k, _setting_text(v), mean.get(tab, {}).get(k, ''), saved))
+    return rows
+
+
 def _csv_text(rows, header):
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator='\n')
     w.writerow(header)
     w.writerows(rows)
-    return buf.getvalue()
+    return '\ufeff' + buf.getvalue()      # UTF-8 mark: Excel otherwise shows mm² as mmÂ²
 
 
 def _numbered_png(picture, points, fade=0.0):
@@ -297,6 +379,20 @@ def _dictionary(paths):
     return lines
 
 
+SETTINGS_README = [
+    '### `settings.csv`',
+    'The settings saved in the dashboard for this dataset, so the results can be reproduced. One row per setting.', '',
+    '- `tab`: the dashboard tab the setting belongs to: `Pixels per mm (Datasets tab)` (the original video\'s scale, '
+    'which every tab uses, and which video the dataset came from), `Chromatophores` (area plot), `Activation` (event and '
+    'wave detection), `Advanced Analytics` (derivative report: Activation and Retraction Thresholds) or '
+    '`Datasets (motion-marker limits)` (the slice step)',
+    '- `setting`: the setting\'s name', '- `value`: its value (lists separated by spaces; empty = not set)',
+    '- `meaning`: what it does, including how activation frame, end frame and duration are measured',
+    '- `saved_utc`: when it was last saved (UTC)', '',
+    'A tab that was never used for this dataset has no rows. The Activation rows come from its last analysis when no '
+    'settings were saved on the tab.', '']
+
+
 def _readme(title, intro, info_rows, paths):
     lines = [f'# {title}', '', intro, '', TRAPS]
     if info_rows:
@@ -304,11 +400,15 @@ def _readme(title, intro, info_rows, paths):
         lines += [f'| {k} | {v} |' for k, v in info_rows] + ['']
     lines += ['## Folders', '', '- `export/`: measurements made by CHROMAS (areas, positions, focus, quality checks)',
               '- `activation/`: results of the activation analysis (events, coupling, waves), if it was run',
-              '- `pictures/`: where each chromatophore is (numbered)', '- `dataset_info.csv`: the table above, as CSV', '']
+              '- `pictures/`: where each chromatophore is (numbered)',
+              '- `dataset_info.csv`: how the dataset was made (the table above, as CSV), including `pixels_per_mm` '
+              '(the original video\'s scale) and `pixels_per_mm_source` (where it came from)',
+              '- `settings.csv`: the dashboard settings saved for the dataset (see below)', '']
     if not any(p.startswith('activation/') for p in paths):
         lines += ['*This dataset was not analysed for activation, so there is no `activation/` folder. Its areas are '
                   'complete; events and coupling were not computed.*', '']
     lines += _dictionary(paths)
+    lines += SETTINGS_README
     lines += ['---', 'Made by the Gilly Lab squid chromatophore dashboard from CHROMAS results '
               '(CHROMAS: Max Planck Institute for Brain Research).', '']
     return '\n'.join(lines)
@@ -332,6 +432,8 @@ def _write_dataset(zf, name, prefix, db):
             zf.writestr(prefix + arc, png)
             members.append((arc, None))
     zf.writestr(prefix + 'dataset_info.csv', _csv_text(info_rows, ['setting', 'value']))
+    zf.writestr(prefix + 'settings.csv', _csv_text(settings_rows(name),
+                                                   ['tab', 'setting', 'value', 'meaning', 'saved_utc']))
     rel = [a for a, _ in members]
     return info_rows, rel
 
@@ -356,7 +458,7 @@ def share(names, combined=False, out_dir=None, log=print):
                 info_rows, rel = _write_dataset(zf, n, f'{n}/', db)
                 index.append(dict(info_rows))
                 all_rel.update(rel)
-            zf.writestr('datasets.csv', pd.DataFrame(index).to_csv(index=False, lineterminator='\n'))
+            zf.writestr('datasets.csv', '\ufeff' + pd.DataFrame(index).to_csv(index=False, lineterminator='\n'))
             intro = (f'{len(names)} datasets, one folder each. `datasets.csv` lists them, one row per dataset (how each '
                      'was made, frames, chromatophores, events). Every folder has the same layout.')
             zf.writestr('README.md', _readme('Squid chromatophore datasets', intro, None, sorted(all_rel)))
