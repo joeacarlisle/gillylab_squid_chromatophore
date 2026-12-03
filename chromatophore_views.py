@@ -14,6 +14,7 @@ were drawn with no width by Bokeh 3.9.
 """
 import functools
 import json
+import weakref
 from pathlib import Path
 
 import cv2
@@ -280,7 +281,7 @@ def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0, num
     return out
 
 
-TOP_N_DEFAULT = 8          # set from chromas_view.TOP_N: how many chromatophores the Reset map button chooses
+TOP_N_DEFAULT = 10         # set from chromas_view.TOP_N: how many chromatophores the Plot top button chooses
 
 
 def _map_size(m, longest):
@@ -349,13 +350,15 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
                                 width=260)
     picture = pn.widgets.Checkbox(name='Territory picture behind', value=True)
     area_on = pn.widgets.Checkbox(name='Area overlay of chosen chromatophores', value=True)
-    click_mode = pn.widgets.RadioButtonGroup(name='A click', options=list(CLICK_MODES), value=CLICK_MODES[0],
-                                             button_type='primary', button_style='outline', width=260)
     clear_btn = pn.widgets.Button(name='Clear graph', width=110)
 
     def _clear(_):
         # empty the area graph, so the next clicks start a new comparison
-        cells_sel.value = []
+        hooks = _CHOICE_HOOKS.get(cells_sel)
+        if hooks and hooks.get('clear'):
+            hooks['clear']()
+        else:
+            cells_sel.value = []
     clear_btn.on_click(_clear)
     show_mm = pn.widgets.Checkbox(name=f'Motion markers and slice coverage '
                                        f'({mm["chromatophore"].nunique() if len(mm) else 0} markers)',
@@ -389,10 +392,7 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
         def _picked(index):
             if index:
                 ids = [int(mm_.iloc[i]['chromatophore']) for i in index]
-                if click_mode.value == CLICK_MODES[0]:
-                    _add_to(cells_sel, ids)
-                else:
-                    _choose(cells_sel, ids)
+                _add_to(cells_sel, ids)
         sel.add_subscriber(_picked)
         layers = [bg] if (pic and bg is not None) else []
         title = 'Click chromatophores (or drag a box) to add their areas to the graph below'
@@ -410,22 +410,25 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
                                      hooks=[_grey_map], title=title, **_map_frame(m))
         return wide(ov)
 
-    reset_btn = pn.widgets.Button(name='Reset map', button_type='default', width=110)
+    top_btn = pn.widgets.Button(name=f'Plot top {TOP_N_DEFAULT}', button_type='default', width=110)
 
-    def _reset(_):
-        # back to the starting choice (the most active chromatophores, as when the dataset opened); the map is drawn
-        # again from scratch, so zoom and pan are reset too even when the choice was already that one
-        opts = list(cells_sel.options)
-        cells_sel.value = opts[:TOP_N_DEFAULT]
+    def _top(_):
+        # the first TOP_N_DEFAULT of the list's order; the map is drawn again from scratch, so zoom and pan are reset
+        # too even when the choice was already that one
+        cells_sel.value = option_values(cells_sel)[:TOP_N_DEFAULT]
         cells_sel.param.trigger('value')
-    reset_btn.on_click(_reset)
+    top_btn.on_click(_top)
+    hooks = _CHOICE_HOOKS.get(cells_sel)
+    if hooks and hooks.get('top_shown'):            # e.g. hidden while the Chromatophores list is Hand picked
+        top_btn.visible = hooks['top_shown']()
+        hooks['on_mode'](lambda: setattr(top_btn, 'visible', hooks['top_shown']()))
 
-    return pn.Column(pn.Row(measure, method, pn.Column(pn.Spacer(height=10), picture, show_mm, area_on),
-                            pn.Column(pn.Spacer(height=22), reset_btn)),
+    return pn.Column(pn.Row(measure, method, pn.Column(pn.Spacer(height=10), picture, show_mm, area_on)),
                      pn.Row(pn.pane.Markdown('**Chromatophore numbers:**', margin=(14, 5, 0, 10)), numbers),
-                     pn.Row(pn.pane.Markdown('**A click on the map:**', margin=(14, 5, 0, 10)), click_mode, clear_btn,
-                            pn.pane.Markdown('*Add to graph: each click adds that chromatophore\'s curve; click it again '
-                                             'to remove it.*', margin=(14, 5, 0, 10))),
+                     pn.Row(pn.pane.Markdown('**The graph:**', margin=(14, 5, 0, 10)), clear_btn, top_btn,
+                            pn.pane.Markdown('*Click a chromatophore on the map to add its curve to the graph; click it '
+                                             'again to take it out. Drag a box to add several.*',
+                                             margin=(14, 5, 0, 10))),
                      pn.bind(plot, measure, picture, show_mm, method, numbers, cells_sel, area_on,
                              units if units is not None else AREA_UNITS[0], ppm_in if ppm_in is not None else 0.0))
 
@@ -499,14 +502,43 @@ def _number_layers(m, nums, cells):
     return out
 
 
-CLICK_MODES = ('Add to graph', 'Show only it')
 MAX_CHOSEN = 16
+
+
+# A chromatophore list can hand the map its own rules (chromas_view's Hand picked list holds only the picks, so a click
+# on the map may choose one the list does not show yet): {'all': () -> every number that may be chosen,
+# 'choose': new chosen list -> None, 'top_shown': () -> bool, 'on_mode': callback -> None (Plot top button shown)}.
+_CHOICE_HOOKS = weakref.WeakKeyDictionary()
+
+
+def set_choice_hooks(cells_sel, **hooks):
+    _CHOICE_HOOKS[cells_sel] = hooks
+
+
+def _set_chosen(cells_sel, new):
+    hooks = _CHOICE_HOOKS.get(cells_sel)
+    if hooks and hooks.get('choose'):
+        hooks['choose'](new)
+    else:
+        cells_sel.value = new
+
+
+def _allowed(cells_sel):
+    hooks = _CHOICE_HOOKS.get(cells_sel)
+    extra = hooks['all']() if hooks and hooks.get('all') else []
+    return set(option_values(cells_sel)) | set(extra)
+
+
+def option_values(widget):
+    """The values a Select or MultiSelect offers, in order (its options may be a list, or a dict label -> value)."""
+    o = widget.options
+    return list(o.values()) if isinstance(o, dict) else list(o)
 
 
 def _add_to(cells_sel, ids):
     """Add chromatophores to the chosen ones, so their area curves are drawn over the curves already in the graph.
     A single click on one already chosen takes it out again.  At most MAX_CHOSEN: the earliest chosen drop out."""
-    allowed = set(cells_sel.options if isinstance(cells_sel.options, list) else list(cells_sel.options))
+    allowed = _allowed(cells_sel)
     ids = [c for c in ids if c in allowed]
     if not ids:
         return
@@ -515,15 +547,15 @@ def _add_to(cells_sel, ids):
         new = [c for c in current if c != ids[0]]
     else:
         new = current + [c for c in ids if c not in current]
-    cells_sel.value = new[-MAX_CHOSEN:]
+    _set_chosen(cells_sel, new[-MAX_CHOSEN:])
 
 
 def _choose(cells_sel, ids):
     """Set the chosen chromatophores (only ones the list offers, at most MAX_CHOSEN)."""
-    allowed = set(cells_sel.options if isinstance(cells_sel.options, list) else list(cells_sel.options))
+    allowed = _allowed(cells_sel)
     ids = [c for c in ids if c in allowed][:MAX_CHOSEN]
     if ids:
-        cells_sel.value = ids
+        _set_chosen(cells_sel, ids)
 
 
 def group_methods(dataset):

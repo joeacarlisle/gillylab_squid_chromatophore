@@ -36,7 +36,7 @@ plot_tools.enable()                  # a full-screen button on every plot
 pn.extension('tabulator')
 
 HEATMAP_MAX_COLUMNS = 1500          # the heat map averages frames together beyond this many columns
-TOP_N = 8                      # chromatophores plotted by default (the ones whose area changes most)
+TOP_N = 10                     # chromatophores the Plot top button chooses (the first of the list's order)
 cv.TOP_N_DEFAULT = TOP_N
 _job = {'running': False, 'log': [], 'status': '', 'started': 0.0, 'stopping': False}     # one run at a time; shared by all browser sessions
 _job_lock = threading.Lock()
@@ -83,6 +83,32 @@ def _cached(key, compute):
 def _datasets():
     df = _cached(('runs',), lambda: _q('SELECT * FROM chromas_runs ORDER BY imported_utc DESC'))
     return df.copy() if df is not None else pd.DataFrame()
+
+
+SORTS = ('Hand picked', 'Biggest change (px)', 'Biggest change for its size', 'Largest at rest')
+SORT_NOTES = {
+    SORTS[0]: 'click chromatophores on the map to list and plot them, in number order; kept for this dataset. Tick '
+              'or untick one in the list, or click it on the map, to plot it or take it off the graph; **Clear graph** '
+              'empties the list (the default)',
+    SORTS[1]: 'range of its area (95th minus 5th percentile), in pixels: large chromatophores first. Your picks stay '
+              f'chosen; **Plot top {TOP_N}** chooses the top {TOP_N} instead',
+    SORTS[2]: 'that range divided by its median area: small ones that swell a lot first. Your picks stay chosen; '
+              f'**Plot top {TOP_N}** chooses the top {TOP_N} instead',
+    SORTS[3]: 'its area at rest (10th percentile, the resting size the Activation tab uses), in pixels. Your picks '
+              f'stay chosen; **Plot top {TOP_N}** chooses the top {TOP_N} instead',
+}
+
+
+def _cell_order(dataset_id, sort):
+    """Chromatophore numbers in the order of `sort` (largest value first; never measured ones last), or in number
+    order for Hand picked."""
+    expr = {SORTS[1]: 'quantile_cont(area, 0.95) - quantile_cont(area, 0.05)',
+            SORTS[2]: '(quantile_cont(area, 0.95) - quantile_cont(area, 0.05)) / nullif(median(area), 0)',
+            SORTS[3]: 'quantile_cont(area, 0.10)'}.get(sort, 'NULL')
+    rows = _cached(('cell order', dataset_id, sort), lambda: _q(f"""
+        SELECT chromatophore, CASE WHEN max(area) > 0 THEN {expr} END AS value FROM chromas_areas
+        WHERE dataset_id = ? GROUP BY chromatophore ORDER BY value DESC NULLS LAST, chromatophore""", (dataset_id,)))
+    return [int(c) for c in rows['chromatophore']]
 
 
 def _cell_stats(dataset_id):
@@ -472,8 +498,14 @@ TIME_UNITS = ('seconds', 'frames')     # x axis of the area graph: time in the v
 
 def chromas_panel(dataset_sel):
     """The Chromatophores tab: areas of the dataset chosen in the sidebar selector `dataset_sel`."""
-    cells_sel = pn.widgets.MultiSelect(name='Chromatophores', options=[], size=10, width=200)
-    relative = pn.widgets.Checkbox(name='Relative change (area / median - 1)', value=False)
+    # tick boxes, not a multi-select list: a click turns a chromatophore on, a second click turns it off (no Ctrl)
+    cells_sel = pn.widgets.CheckBoxGroup(name='Chromatophores', options=[], value=[], inline=False, width=170)
+    cells_box = pn.Column(pn.pane.Markdown('**Chromatophores** (click to plot, click again to remove)',
+                                           margin=(8, 5, 0, 10), width=200),
+                          pn.Column(cells_sel, height=220, scroll=True, width=200,
+                                    styles={'border': '1px solid #c0392b', 'border-radius': '4px'}), width=210)
+    sort_in = pn.widgets.Select(name='Sort the list by', options=list(SORTS), value=SORTS[0], width=200)
+    sort_note = pn.pane.Markdown('', width=200, margin=(0, 5, 0, 10), styles={'font-size': '12px'})
     units = pn.widgets.RadioButtonGroup(name='Area in', options=list(cv.AREA_UNITS), value=cv.AREA_UNITS[0],
                                         button_type='primary', button_style='outline', width=200)
     ppm = PpmControl(dataset_sel, 'Chromatophores tab', width=200, editable=False)   # read-only here: set on the Datasets tab
@@ -482,12 +514,14 @@ def chromas_panel(dataset_sel):
                                              button_type='primary', button_style='outline', width=200)
     area_reset = pn.widgets.Button(name='Reset to defaults', width=200)
     # the area graph's choices are saved per dataset (params_store: processed/settings/<dataset>/chromatophores.json)
-    area_widgets = {'relative': relative, 'area_unit': units, 'time_unit': time_units}
-    AREA_DEFAULTS = {'relative': False, 'area_unit': cv.AREA_UNITS[0], 'time_unit': TIME_UNITS[0]}
+    area_widgets = {'area_unit': units, 'time_unit': time_units, 'sort': sort_in}
+    AREA_DEFAULTS = {'area_unit': cv.AREA_UNITS[1], 'time_unit': TIME_UNITS[0], 'sort': SORTS[0], 'picks': []}
+    picks = {'list': [], 'auto': False}     # the hand-picked chromatophores; auto: the list is being changed by code
 
     def _area_apply(values):
         ppm_state['loading'] = True
         try:
+            picks['list'] = [int(c) for c in values.get('picks') or []]
             for k, w in area_widgets.items():
                 v = values.get(k, AREA_DEFAULTS[k])
                 w.value = v if (not hasattr(w, 'options') or v in w.options) else AREA_DEFAULTS[k]
@@ -496,7 +530,8 @@ def chromas_panel(dataset_sel):
 
     def _area_save(*_):
         if not ppm_state['loading'] and _in_db(dataset_sel.value):
-            ps.save_settings(dataset_sel.value, 'chromatophores', {k: w.value for k, w in area_widgets.items()})
+            ps.save_settings(dataset_sel.value, 'chromatophores',
+                             {**{k: w.value for k, w in area_widgets.items()}, 'picks': picks['list']})
 
     def _load_area_settings(*_):
         _area_apply(ps.load_settings(dataset_sel.value, 'chromatophores', AREA_DEFAULTS)[0])
@@ -504,24 +539,82 @@ def chromas_panel(dataset_sel):
         _w.param.watch(_area_save, 'value')
 
     def _area_reset_click(_):
-        _area_apply(AREA_DEFAULTS)
+        _area_apply({**AREA_DEFAULTS, 'picks': picks['list']})     # the hand-picked chromatophores are kept
         _area_save()
     area_reset.on_click(_area_reset_click)
-    # areas in mm² only make sense as absolute areas: choosing mm² turns the relative change off
-    units.param.watch(lambda e: setattr(relative, 'value', False) if e.new == cv.AREA_UNITS[1] else None, 'value')
     dataset_sel.param.watch(_load_area_settings, 'value')
     _load_area_settings()
 
-    def _on_dataset(*_):
-        if not _in_db(dataset_sel.value):
-            cells_sel.options, cells_sel.value = [], []
-            return
-        s = _cell_stats(dataset_sel.value)
-        cells_sel.options = [int(c) for c in s['chromatophore']]        # most active first
-        cells_sel.value = [int(c) for c in s['chromatophore'].head(TOP_N)]
+    def _sort_list(keep=None):
+        """Fill the list in the chosen order.  Hand picked lists your picks (in number order); another order lists
+        every chromatophore.  keep: the chromatophores to leave highlighted (plotted); none when a dataset opens, so
+        nothing is highlighted until you pick it in the list or on the map."""
+        ds = dataset_sel.value
+        sort_note.object = f'*{SORT_NOTES[sort_in.value]}*'
+        picks['auto'] = True
+        try:
+            if not _in_db(ds):
+                cells_sel.options, cells_sel.value = [], []
+                return
+            ids = _cell_order(ds, SORTS[0] if sort_in.value == SORTS[0] else sort_in.value)
+            picks['list'] = [c for c in picks['list'] if c in set(ids)]
+            if sort_in.value == SORTS[0]:
+                cells_sel.options = sorted(set(picks['list']) | set(keep or []))
+            else:
+                cells_sel.options = ids
+            cells_sel.value = [c for c in (keep or []) if c in set(cells_sel.options)]
+        finally:
+            picks['auto'] = False
 
-    dataset_sel.param.watch(_on_dataset, 'value')
-    _on_dataset()
+    def _remember(new):
+        """Chromatophores highlighted by hand join the picks (kept for the dataset, listed under Hand picked)."""
+        added = [c for c in new if c not in picks['list']]
+        if added:
+            picks['list'] = picks['list'] + added
+            _area_save()
+
+    def _on_pick(e):
+        """A choice made by hand, in the list or on the map.  Taking one out only un-highlights it: it stays listed."""
+        if picks['auto'] or ppm_state['loading'] or not _in_db(dataset_sel.value):
+            return
+        _remember([int(c) for c in (e.new or [])])
+
+    def _choose(new):
+        """A choice from the map (click, box, or a group on the groups map).  Hand picked: the list grows to hold it."""
+        if sort_in.value == SORTS[0]:
+            picks['auto'] = True
+            try:
+                cells_sel.options = sorted(set(picks['list']) | set(cells_sel.value or []) | set(new))
+            finally:
+                picks['auto'] = False
+        cells_sel.value = list(new)
+
+    def _clear():
+        """Clear graph: nothing highlighted; under Hand picked the list is emptied too."""
+        if sort_in.value == SORTS[0]:
+            picks['list'] = []
+            picks['auto'] = True
+            try:
+                cells_sel.value, cells_sel.options = [], []
+            finally:
+                picks['auto'] = False
+            _area_save()
+        else:
+            cells_sel.value = []
+
+    def _all_ids():
+        ds = dataset_sel.value
+        return _cell_order(ds, SORTS[0]) if _in_db(ds) else []
+
+    # the map's Plot top button is hidden while the list is Hand picked
+    cv.set_choice_hooks(cells_sel, all=_all_ids, choose=_choose, clear=_clear,
+                        top_shown=lambda: sort_in.value != SORTS[0],
+                        on_mode=lambda fn: sort_in.param.watch(lambda *_: fn(), 'value'))
+
+    dataset_sel.param.watch(lambda *_: _sort_list(), 'value')
+    sort_in.param.watch(lambda *_: _sort_list(keep=list(cells_sel.value or [])), 'value')
+    cells_sel.param.watch(_on_pick, 'value')
+    _sort_list()
 
     def _banner(dataset_id):
         if not dataset_id:
@@ -670,10 +763,11 @@ def chromas_panel(dataset_sel):
         pn.bind(_banner, dataset_sel),
         pn.pane.Markdown('### Map'), _section(cv.map_view, cells_sel, units, ppm.param.value),
         pn.pane.Markdown('### Chromatophore areas'),
-        pn.Row(pn.Column(cells_sel, relative, pn.pane.Markdown('**Area in**', margin=(10, 5, 0, 10)), units, ppm.panel(),
+        pn.Row(pn.Column(sort_in, sort_note, cells_box, pn.pane.Markdown('**Area in**', margin=(10, 5, 0, 10)), units, ppm.panel(),
                          pn.pane.Markdown('**Time in**', margin=(10, 5, 0, 10)), time_units, area_reset,
                          width=220),
-               pn.Column(pn.bind(_areas, dataset_sel, cells_sel, relative, units, ppm.param.value, time_units),
+               pn.Column(pn.bind(lambda ds, cells, unit, ppm_, tunit: _areas(ds, cells, False, unit, ppm_, tunit),
+                                 dataset_sel, cells_sel, units, ppm.param.value, time_units),
                          sizing_mode='stretch_width'),
                sizing_mode='stretch_width'),
         _lazy('All chromatophores (heat map)', lambda: pn.bind(_heatmap, dataset_sel)),

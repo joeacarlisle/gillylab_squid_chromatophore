@@ -377,7 +377,7 @@ def customized_panel(dataset_sel):
                                           margin=(0, 5, 5, 10), width=220),
                          smooth, markers, reset_btn, saved_note, width=240)
     # the chromatophore map of the Chromatophores tab: a click adds a chromatophore to this graph and table (the list
-    # on the left follows, and the other way round); "Show only it" and "Clear graph" as there
+    # on the left follows, and the other way round); "Clear graph" and "Plot top 10" as there
     def _map(ds):
         if not ds:
             return pn.pane.Markdown('')
@@ -391,8 +391,8 @@ def customized_panel(dataset_sel):
             return pn.pane.Alert(f'The map could not be drawn: {exc}', alert_type='warning')
     map_card = sc.add_arrow(pn.Card(
         pn.pane.Markdown('Click a chromatophore to add it to the graph and table below (click it again to take it '
-                         'out); drag a box to add several. **Show only it** replaces the selection; **Clear graph** '
-                         'empties it. The list on the left follows.', sizing_mode='stretch_width', max_width=900),
+                         'out); drag a box to add several. **Clear graph** empties the selection; '
+                         '**Plot top 10** chooses the first 10 of the list. The list on the left follows.', sizing_mode='stretch_width', max_width=900),
         pn.bind(_map, dataset_sel), title='Map: click chromatophores to add them to the graph', collapsed=False,
         sizing_mode='stretch_width'))
     return pn.Column(intro, map_card,
