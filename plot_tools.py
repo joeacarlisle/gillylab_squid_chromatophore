@@ -8,6 +8,9 @@ Bokeh's FullscreenTool adds a button to a plot's toolbar that expands that plot 
 HoloViews has no option for it, so a plot hook adds it.  enable() sets the hook as a default for the element types
 the dashboard draws; a plot made of several elements gets one button.  Call enable() after hv.extension('bokeh').
 """
+import contextlib
+import time
+
 import holoviews as hv
 from bokeh.models import FullscreenTool
 
@@ -63,3 +66,14 @@ def enable():
             opts.append(el(hooks=[_add_fullscreen]))
     hv.opts.defaults(*opts, backend='bokeh')
     _done['on'] = True
+
+
+@contextlib.contextmanager
+def timing(tab, label):
+    """Prints how long a part of a tab took to build (server side, in the terminal that runs the dashboard); drawing in
+    the browser comes on top of this."""
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f'[{tab}] {label}: {time.perf_counter() - t0:.2f} s', flush=True)

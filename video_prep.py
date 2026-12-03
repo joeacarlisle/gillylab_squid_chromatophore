@@ -337,7 +337,7 @@ def crop_advice(path, info, crop=None):
         except ValueError as exc:
             out.append(('warn', str(exc)))
     if min(w, h) < 512:
-        out.append(('warn', f'A side is under 512 px. Frames for training a model must be at least 512 px on each side; '
+        out.append(('warn', 'A side is under 512 px. Frames for training a model must be at least 512 px on each side; '
                             'a crop this small cannot be used for training.'))
     frames = _sample_frames(path)
     band = 4

@@ -330,12 +330,6 @@ def datasets_panel(dataset_sel=None):
                             styles={'border': '2px solid #c0392b', 'border-radius': '6px', 'padding': '6px 14px'})
     pend = {'kind': None, 'names': []}
     status = pn.pane.Alert('', alert_type='info', visible=False, sizing_mode='stretch_width')
-    # a busy bar and a clock next to the buttons, so a running job (a CHROMAS run, the slice step, a video) is seen
-    # without scrolling to the output box
-    job_bar = pn.indicators.Progress(name='job', active=False, value=None, bar_color='primary', visible=False,
-                                     sizing_mode='stretch_width', height=18)
-    job_text = pn.pane.Markdown('', visible=False, sizing_mode='stretch_width')
-    stop_btn = pn.widgets.Button(name='Stop', button_type='danger', visible=False, width=90)
     log_view = pn.widgets.TextAreaInput(value='', disabled=True, height=160, sizing_mode='stretch_width',
                                         name='Output (newest first)')
     state = {'zarrs': {}, 'exported': {}, 'finished': 0, 'version': dataset_state.version(), 'n_log': 0, 't_log': 0.0}

@@ -17,7 +17,6 @@ set of clicks from the frame's own colours, so the picker starts from a default 
 """
 import threading
 from functools import partial
-from pathlib import Path
 
 import cv2
 import holoviews as hv

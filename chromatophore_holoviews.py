@@ -503,7 +503,6 @@ _add_start = dataset_state.poll_while_running(_add_poll, lambda: _add['running']
 
 
 def _add_click(_):
-    global con
     if _add['running']:
         return
     try:

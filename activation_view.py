@@ -13,9 +13,7 @@ Used by chromatophore_holoviews.py (one line: a tab).  It runs chromas_activatio
 The analysis runs in a background thread, one at a time, so the page stays usable.
 """
 import json
-import contextlib
 import threading
-import time
 from pathlib import Path
 
 import holoviews as hv
@@ -42,14 +40,8 @@ _job = {'running': False, 'log': [], 'status': '', 'finished': 0}
 _job_lock = threading.Lock()
 
 
-@contextlib.contextmanager
 def _timing(label):
-    """Prints how long a part of the Activation tab took to build (server side, in the terminal of the dashboard)."""
-    t0 = time.perf_counter()
-    try:
-        yield
-    finally:
-        print(f'[activation tab] {label}: {time.perf_counter() - t0:.2f} s', flush=True)
+    return plot_tools.timing('activation tab', label)
 
 
 def _timed(label, make):

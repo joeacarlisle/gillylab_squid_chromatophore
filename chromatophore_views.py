@@ -67,26 +67,6 @@ def extras_dir(dataset):
     return export_dir(dataset) / 'extras'
 
 
-def px_per_mm(dataset):
-    """Pixels per mm for a dataset, 0 if unknown: the value of its original recording (shared by every dataset made
-    from that video), see params_store.px_per_mm."""
-    import params_store as ps
-    return ps.px_per_mm(dataset)[0]
-
-
-def set_px_per_mm(dataset, value):
-    """Store pixels per mm for the dataset's original recording (params_store keeps the earlier values)."""
-    import params_store as ps
-    ps.set_px_per_mm(dataset, value)
-
-
-def area_text(px, unit, ppm):
-    """An area for display: '1846 px', or '0.0115 mm²' when mm² is chosen and pixels per mm is known."""
-    if unit == AREA_UNITS[1] and ppm:
-        return f'{px / ppm ** 2:.3g} mm²'
-    return f'{px:.0f} px'
-
-
 AREA_UNITS = ('pixels', 'mm²')
 
 

@@ -494,7 +494,7 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
     started = datetime.now().timestamp()
     try:
         _stream(cmd, st['home'], log, stop_on=lookup_run_problem if method == 'lookup' else None)
-    except RuntimeError as exc:
+    except RuntimeError:
         if clicked and table.exists() and table.stat().st_mtime >= started - 1:
             problem = lookup_table_problem(table, video)
             if problem:

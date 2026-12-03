@@ -9,7 +9,6 @@ What CHROMAS measures: for every chromatophore it follows through the video, the
 sac.  A chromatophore expands when the muscles pull its sac open and contracts when they relax, so the area
 over time is the direct record of that cell's activity.  Brightness-in-a-box (the other tabs) is the sum of many.
 """
-import contextlib
 import re
 import threading
 import time
@@ -54,15 +53,8 @@ def _q(sql, params=()):
         con.close()
 
 
-@contextlib.contextmanager
 def _timing(label):
-    """Prints how long a part of the Chromatophores tab took to build (server side, in the terminal that runs the
-    dashboard).  Drawing in the browser comes on top of this."""
-    t0 = time.perf_counter()
-    try:
-        yield
-    finally:
-        print(f'[chromatophores tab] {label}: {time.perf_counter() - t0:.2f} s', flush=True)
+    return plot_tools.timing('chromatophores tab', label)
 
 
 _cache = {}

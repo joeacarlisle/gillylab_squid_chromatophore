@@ -31,7 +31,7 @@ def window_features(signal, fps, cfg, lost=None):
     """One row per window: t_start_s, t_end_s, t_center_s, p2p, rms, dom_freq_hz, peak_conc, lost_frac.
 
     lost: optional per-frame flags from the ROI tracker; lost_frac is the share of the window's frames flagged."""
-    a, c = cfg['analysis'], cfg['classify']
+    a = cfg['analysis']
     lo, hi = a['band_hz']
     nfft = int(a['nfft'])
     freqs = np.fft.rfftfreq(nfft, 1.0 / fps)

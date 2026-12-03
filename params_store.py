@@ -34,7 +34,6 @@ SETTINGS_DIR = PROCESSED / 'settings'
 EXPORTS_DIR = PROCESSED / 'exports'
 EXPORT_DIR = PROCESSED / 'chromas_export'          # CHROMAS results as the dashboard exports them (chromas_export.py)
 VIDEO_PREP_DIR = PROCESSED / 'video_prep'           # records of the copies made in the Video tab (video_prep.py)
-ACTIVATION_DIR = PROCESSED / 'chromas_activation'   # Activation tab results (chromas_activation.py)
 SCHEMA_VERSION = 1
 
 

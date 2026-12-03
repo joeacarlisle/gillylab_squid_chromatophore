@@ -29,9 +29,7 @@ it.  Exports made before the angle was stored have no 'orientation': positions a
 Reads processed/chromas_export/<dataset>/ (areas, centroids, extras/slices_<chunk>.npz written by the CHROMAS
 `slice` step).  Plots have fixed or capped widths, as in chromatophore_views.py.
 """
-import contextlib
 import functools
-import time
 import warnings
 
 import holoviews as hv
@@ -335,7 +333,7 @@ def motor_units_view(dataset, chunk):
           'from how the outline moves, not recorded from nerves. The CHROMAS authors found 3 to 4 components per '
           'chromatophore in cuttlefish, and ask for about 50 pixels across a chromatophore; with fewer pixels, or '
           'few frames, the numbers here are not reliable.', width=W)
-    layers = [_cells_layer(cell_pos)]
+    w = pd.DataFrame()
     sl = slices(dataset)
     if len(wed) and int(chunk) in sl:
         ids, arr, orient = sl[int(chunk)]
@@ -348,28 +346,58 @@ def motor_units_view(dataset, chunk):
             w['wx'] = w['x_px'] + r * np.cos(theta)
             w['y_plot'] = -(w['y_px'] + r * np.sin(theta))
             w['colour'] = w['unit'].map(_colour)
-            layers.append(hv.Points(w, ['wx', 'y_plot'], ['chromatophore', 'slice', 'unit', 'colour']).opts(
-                size=6, color='colour', line_color='black', line_width=0.4, alpha=0.9, tools=['hover']))
     comp_hist = _hist(k, np.arange(0.5, k.max() + 1.5), 'independent components (putative motor neurons)',
-                      'Components per chromatophore')
+                      'Components per chromatophore', ylabel='chromatophores')
     unit_hist = _hist(units['n_chromatophores'], np.arange(0.5, units['n_chromatophores'].max() + 1.5),
-                      'chromatophores in the unit', 'Chromatophores per motor unit', '#55a868')
-    table = units.sort_values('n_chromatophores', ascending=False)
+                      'chromatophores in the unit', 'Chromatophores per motor unit', '#55a868', ylabel='motor units')
+    table = units.sort_values('n_chromatophores', ascending=False).reset_index(drop=True)
     table['hull_px2'] = table['hull_px2'].round(0)
-    tab = pn.widgets.Tabulator(table, show_index=False, disabled=True, theme='midnight', width=560, height=240)
-    return pn.Column(head, _map(dataset, layers, cell_pos, 'Putative motor units: each dot is a wedge, coloured by '
-                                                           'the unit of its dominant component'),
-                     pn.Row(comp_hist, unit_hist), tab, sizing_mode='stretch_width')
+    table.insert(1, 'colour', table['unit'].map(_colour))      # the unit's colour on the map
+    tab = pn.widgets.Tabulator(table, show_index=False, disabled=True, theme='midnight', width=600, height=240,
+                               selectable='checkbox', formatters={'colour': {'type': 'color'}},
+                               titles={'colour': 'map colour'})
+    show_all = pn.widgets.Button(name='Show all units', button_type='default', width=130)
+    show_all.on_click(lambda _: setattr(tab, 'selection', []))
+
+    def draw(selection):
+        """The map: every unit's wedges, or, with rows ticked in the table, those units' wedges large and bright,
+        their chromatophores ringed, and the rest faded."""
+        chosen = set(table.loc[selection, 'unit'].astype(int)) if selection else set()
+        layers = [_cells_layer(cell_pos)]
+        title = 'Putative motor units: each dot is a wedge, coloured by the unit of its dominant component'
+        if len(w):
+            on = w['unit'].isin(chosen) if chosen else pd.Series(True, index=w.index)
+            vd = ['chromatophore', 'slice', 'unit', 'colour']
+            if chosen:
+                layers.append(hv.Points(w[~on], ['wx', 'y_plot'], vd).opts(
+                    size=4, color='colour', line_alpha=0, alpha=0.15, tools=['hover']))
+                cells_on = cell_pos.loc[sorted(set(w.loc[on, 'chromatophore']))].reset_index()
+                cells_on['y_plot'] = -cells_on['y_px']
+                layers.append(hv.Points(cells_on, ['x_px', 'y_plot'], ['chromatophore']).opts(
+                    size=22, color=None, fill_alpha=0, line_color='black', line_width=2))
+                title = (f'Unit{"s" if len(chosen) > 1 else ""} {", ".join(str(u) for u in sorted(chosen))}: '
+                         f'{int(on.sum())} wedges on {len(cells_on)} chromatophores (ringed); other units faded')
+            layers.append(hv.Points(w[on], ['wx', 'y_plot'], vd).opts(
+                size=9 if chosen else 6, color='colour', line_color='black', line_width=0.6 if chosen else 0.4,
+                alpha=1.0 if chosen else 0.9, tools=['hover']))
+        return _map(dataset, layers, cell_pos, title)
+
+    note = pn.pane.Markdown('**Tick units in the table** to show only their wedges on the map (their chromatophores '
+                            'are ringed); **Show all units** brings every unit back. The *map colour* column is the '
+                            'colour of the unit\'s dots. Hover over a dot for its chromatophore, wedge and unit.',
+                            width=W)
+    return pn.Column(head, note, pn.Row(tab, pn.Column(pn.Spacer(height=4), show_all)),
+                     pn.bind(draw, tab.param.selection), pn.Row(comp_hist, unit_hist), sizing_mode='stretch_width')
 
 
 # ── 3. Cluster statistics ─────────────────────────────────────────────────────────
-def _hist(values, bins, xlabel, title, colour='#4c72b0'):
+def _hist(values, bins, xlabel, title, colour='#4c72b0', ylabel='clusters'):
     values = np.asarray([v for v in values if np.isfinite(v)], float)
     if not len(values):
         return pn.pane.Markdown(f'*{title}: nothing to show.*', width=440)
     counts, edges = np.histogram(values, bins=bins)
     h = hv.Histogram((edges, counts), kdims=[hv.Dimension('x', label=xlabel)],
-                     vdims=[hv.Dimension('count', label='clusters')]).opts(
+                     vdims=[hv.Dimension('count', label=ylabel)]).opts(
         color=colour, tools=['hover'], width=440, height=280, title=title)
     return pn.pane.HoloViews(h, linked_axes=False)
 
@@ -604,14 +632,8 @@ def overlap_view(dataset):
 
 
 # ── The tab ─────────────────────────────────────────────────────────────────────
-@contextlib.contextmanager
 def _timing(label):
-    """Prints how long a report took to build (server side, in the terminal that runs the dashboard)."""
-    t0 = time.perf_counter()
-    try:
-        yield
-    finally:
-        print(f'[advanced analytics tab] {label}: {time.perf_counter() - t0:.2f} s', flush=True)
+    return plot_tools.timing('chromas reports tab', label)
 
 
 def supplemental_panel(dataset_sel):

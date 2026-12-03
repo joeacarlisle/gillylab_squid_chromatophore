@@ -47,8 +47,9 @@ def box_to_crop(x0, x1, y0, y1, W, H):
 
 def video_groups(st):
     """{folder label: {file label: full path}} for the videos the dashboard can find: the CHROMAS data folder, this
-    project's videos/ and examples/<name>/ folders.  Newest first within each folder."""
-    folders = [('CHROMAS data folder', st['data_dir']), ('videos/', cb.BASE_DIR / 'videos')]
+    project's examples/<name>/ folders.  Newest first within each folder.  The project's videos/ folder (the Signal
+    tab's demo and jeb clips) is left out: those are not CHROMAS recordings."""
+    folders = [('CHROMAS data folder', st['data_dir'])]
     ex = cb.BASE_DIR / 'examples'
     if ex.is_dir():
         folders += [(f'examples/{d.name}/', d) for d in sorted(ex.iterdir()) if d.is_dir()]
@@ -146,8 +147,7 @@ def video_panel():
     def _box_from_text():
         """Put the box where the crop text says; no box when the text is empty (whole frame).  An invalid text leaves
         the box where it is."""
-        W, H = editor['W'], editor['H']
-        if not W:
+        if not editor['W']:
             return
         try:
             crop = vp.parse_crop(crop_in.value)
