@@ -39,6 +39,7 @@ import json
 import holoviews as hv
 import numpy as np
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
 
 import chromas_view as chv
@@ -172,7 +173,12 @@ def _peak_order(dataset_id):
 
 def customized_panel(dataset_sel):
     """The Advanced Analytics tab for the dataset chosen in the sidebar."""
-    cells_sel = pn.widgets.MultiSelect(name='Chromatophores (fastest expansion first)', options=[], size=12, width=220)
+    # tick boxes, as on the Chromatophores tab: a click turns a chromatophore on, a second click turns it off
+    cells_sel = pn.widgets.CheckBoxGroup(name='Chromatophores', options=[], value=[], inline=False, width=190)
+    cells_box = pn.Column(pn.pane.Markdown('**Chromatophores**, fastest expansion first (click to plot, click again '
+                                           'to remove)', margin=(8, 5, 0, 10), width=220),
+                          pn.Column(cells_sel, height=260, scroll=True, width=220,
+                                    styles={'border': '1px solid #c0392b', 'border-radius': '4px'}), width=230)
     ppm = PpmControl(dataset_sel, 'Advanced Analytics tab', editable=False)       # read-only here: set on the Datasets tab
     rate_unit = pn.widgets.Select(name='Rate in', options=list(RATE_UNITS), value=RATE_UNITS[0], width=220)
     x_unit = pn.widgets.RadioButtonGroup(name='x axis', options=list(X_UNITS), value=X_UNITS[0],
@@ -357,7 +363,7 @@ def customized_panel(dataset_sel):
         'and the lab\'s original *Derivatives* figure), in mm² per frame. Areas are CHROMAS\'s, converted with the '
         'pixels per mm of the original video, set on the **2 Datasets** tab. Smoothing averages the areas over a few frames first; it lowers and widens the peaks, so '
         'leave it at 1 to match the original figure.', sizing_mode='stretch_width')
-    controls = pn.Column(cells_sel, ppm.panel(), rate_unit, threshold,
+    controls = pn.Column(cells_box, ppm.panel(), rate_unit, threshold,
                          pn.pane.Markdown('*Activation: the first frame whose rate is above this value, in the rate '
                                           'units chosen above (dashed line and rings on the plot).*',
                                           margin=(0, 5, 5, 10), width=220),
@@ -382,8 +388,8 @@ def customized_panel(dataset_sel):
         if not ds:
             return pn.pane.Markdown('')
         exp = cv.export_dir(ds)
-        if not (exp / 'centroids.csv').exists():
-            return pn.pane.Markdown('*The map needs chromatophore positions: import the dataset again in the '
+        if not tables.exists(exp / 'centroids.csv'):
+            return pn.pane.Markdown('*The map needs chromatophore positions: load the dataset into the dashboard again in the '
                                     '**2 Datasets** tab.*')
         try:
             return cv.map_view(ds, cells_sel, None, ppm.param.value)

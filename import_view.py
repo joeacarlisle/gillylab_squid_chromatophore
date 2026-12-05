@@ -1,26 +1,25 @@
 """Datasets tab for the dashboard: everything that builds CHROMAS data, in one place.
 
 Used by chromatophore_holoviews.py (one line: a tab).  At the top, the form that runs CHROMAS on a video
-(chromas_view.run_form).  Below, every CHROMAS dataset it can find and what has been done with it, with the two
-import steps of chromas_bridge.py:
+(chromas_view.run_form).  Below, every dataset found anywhere, with its two parts:
 
-    Import from CHROMAS   read a finished CHROMAS dataset (<name>.zarr) with chromas_export.py in the CHROMAS Python,
-                          write processed/chromas_export/<name>/, and load it into processed/gl_chromas.duckdb
-    Load exported         load processed/chromas_export/<name>/ into the database again (no CHROMAS needed),
-                          e.g. for results exported on another computer
+    CHROMAS result   <name>.zarr, in the CHROMAS output folder or the archive folder (its path is in the table)
+    dashboard tables processed/chromas_export/<name>/ (Parquet) + its rows in processed/gl_chromas.duckdb
 
-A dataset imported before positions were exported (no centroids.csv) cannot be analysed in the Activation tab;
-importing it again from its .zarr adds them.  Runs in a background thread, one job at a time.
+Under the table, three buttons act on the ticked datasets: Remove from Dashboard (chromas_bridge.remove_dataset),
+Archive CHROMAS result (archive_result) and Restore CHROMAS result (restore_dataset: back from the archive, and
+loaded again if it was removed).  Runs in a background thread, one job at a time.
 """
 import json
 import os
+from pathlib import Path
 import re
 import threading
 import time
 from datetime import datetime
-from pathlib import Path
 
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
 
 import chromas_activation as ca
@@ -28,6 +27,7 @@ import chromas_bridge as cb
 import dataset_state
 import params_store as ps
 import share_datasets as sd
+import dataset_packages as dp
 from chromas_view import run_form
 from ppm_control import PpmControl
 import section_card as sc
@@ -35,7 +35,6 @@ import territory_suggest as tsug
 
 pn.extension('tabulator')
 
-METHOD_KEEP = '(keep / unknown)'
 _job = {'running': False, 'log': [], 'status': '', 'finished': 0, 'started': 0.0, 'stopping': False}
 _job_lock = threading.Lock()
 
@@ -64,23 +63,6 @@ def _start(fn, label):
 
     threading.Thread(target=work, daemon=True).start()
     return True
-
-
-def _zarrs(extra_dir=None):
-    """{dataset name: .zarr path} in the CHROMAS output folder (and one more folder, if given)."""
-    found = {}
-    dirs = []
-    try:
-        dirs.append(cb.settings()['output_dir'])
-    except Exception:
-        pass
-    if extra_dir:
-        dirs.append(Path(extra_dir))
-    for d in dirs:
-        if d.is_dir():
-            for z in sorted(d.glob('*.zarr')):
-                found.setdefault(z.stem, z)
-    return found
 
 
 def _mtime(path):
@@ -132,6 +114,7 @@ def run_summary(exp, db=None):
         stale = datetime.fromisoformat(ri['areas_utc']).timestamp() > _mtime(exp / 'extras' / 'extras.json') > 0
     except (KeyError, ValueError):
         pass
+    out['method'] = ri.get('method', '')
     for key, name in (('slices', 'slice step'), ('clusters', 'grouping'), ('motor_units', 'motor units')):
         out[name] = ('stale' if stale else 'yes') if found.get(key) else 'no'
     out['colours'] = (exp / 'lookup_table.npz').exists()
@@ -143,25 +126,30 @@ def _yn(flag):
     return 'yes' if flag else 'no'
 
 
-def inventory(extra_dir=None):
-    """One row per dataset found anywhere: CHROMAS output, export folders, database, activation results."""
-    zarrs = _zarrs(extra_dir)
+def inventory():
+    """One row per dataset found anywhere: its CHROMAS result (output or archive folder), its dashboard tables
+    (exported files + database), Activation results.  Returns (table, usable results {name: .zarr}, exported
+    folders, cb.locate_results())."""
+    found = cb.locate_results()
+    zarrs = {n: r['path'] for n, r in found.items() if r['where'] in ('here', 'archived')}
     exported = {d.name: d for d in ca.EXPORT_DIR.iterdir() if (d / 'info.json').exists()} if ca.EXPORT_DIR.exists() else {}
     in_db = {r[0]: r for r in cb.list_datasets()}
     stats = cb.area_summary()
-    names = sorted(set(zarrs) | set(exported) | set(in_db))
+    # a dataset whose only trace is a trashed result (older Delete or Move to trash) is not listed
+    names = sorted(n for n in set(found) | set(exported) | set(in_db)
+                   if n in exported or n in in_db or found[n]['where'] != 'trash')
     rows = []
     for n in names:
         exp = exported.get(n)
-        has_pos = bool(exp and (exp / 'centroids.csv').exists())
+        has_pos = bool(exp and tables.exists(exp / 'centroids.csv'))
         analysed = (ca.OUT_DIR / n / 'summary.json').exists()
-        if not exp:
-            todo = 'Import from CHROMAS' if n in zarrs else 'Exported files missing: needs its .zarr'
+        loaded = bool(exp) and n in in_db
+        if not loaded:
+            todo = ('Restore CHROMAS result to load it' if (n in zarrs or exp) else
+                    'Nothing to load: run CHROMAS on the video again')
         elif not has_pos:
-            todo = ('Import from CHROMAS again (adds positions)' if n in zarrs else
-                    'No positions (CHROMAS tab only); the Activation tab needs its .zarr')
-        elif n not in in_db:
-            todo = 'Load exported'
+            todo = ('No positions: Remove from Dashboard, then Restore CHROMAS result' if n in zarrs else
+                    'No positions (Chromatophores tab only)')
         elif not analysed:
             todo = 'Ready: analyse in the Activation tab'
         else:
@@ -169,9 +157,12 @@ def inventory(extra_dir=None):
         db = in_db.get(n)
         sm = run_summary(exp, stats.get(n)) if exp else {}
         method = (db[4] or '') if db else ''
+        if method and exp and not sm.get('method'):
+            cb.update_run_info(n, method=method)     # recorded with the files, so it survives an unload
+        method = method or sm.get('method', '')
         measured = sm.get('measured')
-        rows.append({'dataset': n, 'CHROMAS result (.zarr)': str(zarrs[n]) if n in zarrs else '',
-                     'exported': _yn(exp), 'positions': _yn(has_pos), 'in database': _yn(n in in_db),
+        rows.append({'_loaded': loaded, 'dataset': n, 'CHROMAS result (.zarr)': str(zarrs[n]) if n in zarrs else '',
+                     'next step': todo, 'positions': _yn(has_pos),
                      'method': method,
                      'measured / numbered': (f"{measured} of {sm['numbered']}" if measured is not None else
                                              (str(int(db[1])) if db else '')),
@@ -186,8 +177,8 @@ def inventory(extra_dir=None):
                      'analysed (Activation)': _yn(analysed),
                      'slice step': sm.get('slice step', ''), 'grouping': sm.get('grouping', ''),
                      'motor units': sm.get('motor units', ''),
-                     'quality checks': _yn(exp and (exp / 'extras' / 'extras.json').exists()), 'next step': todo})
-    return pd.DataFrame(rows), zarrs, exported
+                     'quality checks': _yn(exp and (exp / 'extras' / 'extras.json').exists())})
+    return pd.DataFrame(rows), zarrs, exported, found
 
 
 def datasets_panel(dataset_sel=None):
@@ -195,14 +186,15 @@ def datasets_panel(dataset_sel=None):
     result deleted while other datasets exist (the other tabs are showing it)."""
     st = cb.settings()
     problems = cb.check_install(st)
-    extra_in = pn.widgets.TextInput(name='Also look for .zarr results in this folder (optional)', width=420,
-                                    placeholder=r'e.g. C:\data\chromas_runs')
+    # the archive folder: CHROMAS results moved there (Archive, under the table) are found, loaded and used by the extra steps
+    archive_in = pn.widgets.TextInput(name='Archive folder for CHROMAS results (remembered)', width=420,
+                                      value=cb.archive_dir(), placeholder=r'e.g. E:\chromas_archive')
     refresh_btn = pn.widgets.Button(name='Refresh', width=90)
+    show_removed = pn.widgets.Checkbox(name='Also show datasets not in the dashboard (removed, or not loaded yet)',
+                                       value=False, margin=(14, 10, 0, 10))
     untick_btn = pn.widgets.Button(name='Untick all', width=100)
     table = pn.widgets.Tabulator(pd.DataFrame(), show_index=False, disabled=True, theme='midnight',
                                  selectable='checkbox', height=320, sizing_mode='stretch_width')
-    method_sel = pn.widgets.Select(name='Segmentation method used (recorded with the data)',
-                                   options=[METHOD_KEEP] + list(cb.METHODS), value=METHOD_KEEP, width=300)
     extras_btn = pn.widgets.Button(name='Export quality checks', disabled=bool(problems))
     slice_btn = pn.widgets.Button(name='Run slice step', button_type='primary', disabled=bool(problems))
     cluster_btn = pn.widgets.Button(name='Run CHROMAS grouping', disabled=bool(problems))
@@ -221,7 +213,7 @@ def datasets_panel(dataset_sel=None):
     suggest_out = pn.pane.Markdown('', sizing_mode='stretch_width', max_width=sc.HELP_WIDTH, margin=(0, 10))
 
     def _suggest(_):
-        names = [n for n in _selected() if (ps.EXPORT_DIR / str(n) / 'centroids.csv').exists()]
+        names = [n for n in _selected() if tables.exists(ps.EXPORT_DIR / str(n) / 'centroids.csv')]
         if not names:
             suggest_out.object = '*Tick a dataset in the table (card 2) first.*'
             return
@@ -311,15 +303,20 @@ def datasets_panel(dataset_sel=None):
     video_chunk = pn.widgets.IntInput(name='Chunk', value=0, start=0, width=70)
     video_secs = pn.widgets.IntInput(name='Seconds (0 = whole chunk)', value=20, start=0, width=170)
     video_btn = pn.widgets.Button(name='Make video', button_type='primary', disabled=bool(problems))
-    import_btn = pn.widgets.Button(name='Import from CHROMAS (.zarr)', button_type='primary',
-                                   disabled=bool(problems))
-    load_btn = pn.widgets.Button(name='Load exported results')
     share_mode = pn.widgets.RadioButtonGroup(name='Share as', options=['One zip per dataset', 'One zip for all ticked'],
                                              value='One zip per dataset', button_type='primary', button_style='outline',
                                              width=330)
     share_btn = pn.widgets.Button(name='Share datasets (CSV)', button_type='primary', width=190)
-    remove_btn = pn.widgets.Button(name='Remove from dashboard', button_type='warning')
-    zarr_btn = pn.widgets.Button(name='Delete CHROMAS result (.zarr)', button_type='danger')
+    remove_btn = pn.widgets.Button(name='Remove from Dashboard', button_type='warning', width=200)
+    archive_btn = pn.widgets.Button(name='Archive CHROMAS result (.zarr)', button_type='primary', width=250)
+    restore_btn = pn.widgets.Button(name='Restore CHROMAS result', button_type='success', width=220)
+    # packages for another computer (dataset_packages.py)
+    send_btn = pn.widgets.Button(name='Send to another computer', button_type='primary', width=220)
+    send_zarr = pn.widgets.Checkbox(name='include the CHROMAS result (.zarr; large, needed only for the extra steps)',
+                                    value=False, margin=(14, 10, 0, 10))
+    add_path = pn.widgets.TextInput(name='Package from another computer (.zip, or a folder of them)', width=480,
+                                    placeholder=r'e.g. C:\Users\joeac\Downloads\FASTEC-..._20261204_1730.zip')
+    add_btn = pn.widgets.Button(name='Add from another computer', button_type='primary', width=220)
     confirm_text = pn.pane.Markdown('', sizing_mode='stretch_width')
     lookup_chk = pn.widgets.Checkbox(name='Also remove the saved lookup table of each', value=False)
     typed_in = pn.widgets.TextInput(name='Type the dataset name to confirm', width=320, visible=False)
@@ -332,10 +329,18 @@ def datasets_panel(dataset_sel=None):
     status = pn.pane.Alert('', alert_type='info', visible=False, sizing_mode='stretch_width')
     log_view = pn.widgets.TextAreaInput(value='', disabled=True, height=160, sizing_mode='stretch_width',
                                         name='Output (newest first)')
-    state = {'zarrs': {}, 'exported': {}, 'finished': 0, 'version': dataset_state.version(), 'n_log': 0, 't_log': 0.0}
+    state = {'zarrs': {}, 'exported': {}, 'found': {}, 'finished': 0, 'version': dataset_state.version(), 'n_log': 0,
+             't_log': 0.0}
 
     def _refresh(*_):
-        df, state['zarrs'], state['exported'] = inventory(extra_in.value.strip() or None)
+        df, state['zarrs'], state['exported'], state['found'] = inventory()
+        if len(df):
+            hidden = int((~df['_loaded']).sum())
+            show_removed.name = (f'Also show the {hidden} dataset(s) not in the dashboard (removed, or not loaded yet)'
+                                 if hidden else 'Also show datasets not in the dashboard (none now)')
+            if not show_removed.value:
+                df = df[df['_loaded']]
+            df = df.drop(columns=['_loaded']).reset_index(drop=True)
         table.value = df
         table.selection = []
         _show_chunks()
@@ -387,8 +392,6 @@ def datasets_panel(dataset_sel=None):
         df = table.value
         return [df.iloc[i]['dataset'] for i in (table.selection or []) if i < len(df)]
 
-    def _method():
-        return None if method_sel.value == METHOD_KEEP else method_sel.value
 
     def _say(msg):
         with _job_lock:
@@ -421,8 +424,8 @@ def datasets_panel(dataset_sel=None):
                         cb.run_extra_step(zarrs[n], n, step, log=_log, chunks=chunks, slice_values=vals)
                         try:
                             ex = cb.EXPORT_DIR / n / 'extras'
-                            files = {f: (ex / f).read_text(encoding='utf-8') for f in
-                                     ('motion_markers.csv', 'slices_summary.csv') if (ex / f).exists()}
+                            files = {f: tables.csv_text(ex / f, bom=False) for f in
+                                     ('motion_markers.csv', 'slices_summary.csv') if tables.exists(ex / f)}
                             files['command.txt'] = 'chromas slice <zarr> -n 1 -t 2 ' + ' '.join(cb.slice_args(vals)) + \
                                 (f' --chunk-selection {chunks}' if chunks else '')
                             folder = ps.snapshot(n, 'slice', {**vals, 'chunks': chunks}, files,
@@ -481,45 +484,64 @@ def datasets_panel(dataset_sel=None):
         _start(run, f'Making the {kind} video of chunk {chunk} for {", ".join(todo)} (needs the CHROMAS Python; '
                     f'about as long as the video)')
 
-    def _import(_):
+    def _restore_ds(_):
+        # Restore CHROMAS result: an archived result comes back to this PC, and the dataset is loaded into the
+        # dashboard if it is not (from its saved files, else from the result; nothing is rerun)
         names = _selected()
-        todo = [n for n in names if n in state['zarrs']]
-        if not todo:
-            _say('Failed: tick one or more datasets that have a CHROMAS result (.zarr) in the table.')
+        if not names:
+            _say('Failed: tick one or more datasets in the table.')
             return
-        zarrs, method = dict(state['zarrs']), _method()
         known = dict(zip(table.value['dataset'], table.value['method']))
 
         def run():
-            for n in todo:
-                cb.import_dataset(zarrs[n], n, method=method or known.get(n) or None, log=_log)
-            dataset_state.bump(select=todo[-1])
-            skipped = [n for n in names if n not in todo]
-            extra = f' Skipped (no .zarr found): {", ".join(skipped)}.' if skipped else ''
-            return f'imported {", ".join(todo)}.{extra}'
+            done, failed = [], []
+            for n in names:
+                try:
+                    done.append(f'{n}: {cb.restore_dataset(n, method=known.get(n) or None, log=_log)}')
+                except ValueError as exc:
+                    failed.append(str(exc))
+            dataset_state.bump(select=names[-1] if not failed else None)
+            return '; '.join(done) + ('. Not restored: ' + ' '.join(failed) if failed else '.')
         poller()
-        _start(run, f'Importing {", ".join(todo)}')
+        _start(run, f'Restoring {", ".join(names)}')
 
-    def _load(_):
-        names = _selected()
-        todo = [n for n in names if n in state['exported']]
-        if not todo:
-            _say('Failed: tick one or more datasets that are exported (the "exported" column).')
+    def _send(_):
+        names = [n for n in _selected() if n in state['exported']]
+        if not names:
+            _say('Failed: tick one or more datasets in the table.')
             return
-        method = _method()
+        include = bool(send_zarr.value)
+
         def run():
-            done = cb.load_exports(todo, method, log=_log)
-            dataset_state.bump(select=done[-1] if done else None)
-            return f'loaded {", ".join(done)}.'
+            paths = dp.make_packages(names, include_result=include, log=_log)
+            if os.name == 'nt':
+                os.startfile(str(paths[0].parent))                 # the dashboard runs on this computer
+            return (f'{len(paths)} package(s) in {paths[0].parent}: copy them to the other computer (USB drive, Drive, '
+                    f'server) and use Add from another computer there.')
         poller()
-        _start(run, f'Loading {", ".join(todo)}')
+        _start(run, f'Packing {", ".join(names)} for another computer')
+
+    def _add(_):
+        where = add_path.value.strip().strip('"')
+        if not where:
+            _say('Failed: type the path of the package (.zip) or of a folder of packages.')
+            return
+
+        def run():
+            added, problems = dp.add_packages(where, log=_log)
+            if added:
+                dataset_state.bump(select=added[-1])
+            msg = f'added {", ".join(added)}.' if added else 'nothing added.'
+            return msg + (' Not added: ' + ' '.join(problems) if problems else '')
+        poller()
+        _start(run, 'Adding from another computer')
 
     def _share(_):
         names = _selected()
         todo = [n for n in names if n in state['exported']]
         if not todo:
-            _say('Failed: tick one or more exported datasets in the table (the "exported" column); the tick box in the '
-                 'header ticks them all.')
+            _say('Failed: tick one or more datasets whose dashboard copy is there (the "dashboard copy" column); the '
+                 'tick box in the header ticks them all.')
             return
         combined = share_mode.value == 'One zip for all ticked'
 
@@ -574,54 +596,57 @@ def datasets_panel(dataset_sel=None):
         for n in names:
             plan = cb.removal_plan(n)
             what = '; '.join(f'{w}' + (f' ({f:,} files, {cb._human(b)})' if p is not None else '') for w, p, f, b in plan)
-            kept = ('Kept: its CHROMAS result (.zarr), so **Import from CHROMAS** brings it back.' if n in state['zarrs']
-                    else '**Warning: there is no .zarr for it here, so it cannot be brought back after this.**')
+            kept = ('Kept: its CHROMAS result and settings, so **Restore CHROMAS result** brings it back.'
+                    if n in state['zarrs'] else
+                    '**Warning: it has no CHROMAS result, so it cannot be brought back after this.**')
             lines.append(f'- **{n}**: removes {what or "nothing (already gone)"}. {kept}')
-        confirm_text.object = ('**Remove from the dashboard?**  \n' + '\n'.join(lines) +
+        confirm_text.object = ('**Remove from the Dashboard?**  \n' + '\n'.join(lines) +
                                '  \nVideos, lookup tables and CHROMAS results are not touched unless you tick the box.' + use_note)
         pend.update(kind='remove', names=names)       # (switch_to set above when needed)
         lookup_chk.visible, typed_in.visible = True, False
-        confirm_btn.name = 'Yes, remove from dashboard'
+        confirm_btn.name = 'Yes, remove'
         confirm_box.visible = True
 
-    def _ask_zarr(_):
-        names = _selected()
-        if len(names) != 1:
-            _say('Failed: tick exactly one dataset to delete its CHROMAS result (.zarr).')
-            return
-        n = names[0]
-        if n not in state['zarrs']:
-            _say(f'Failed: {n} has no CHROMAS result (.zarr) in the list.')
-            return
-        use_note = ''                    # the other tabs read the exported files, not the .zarr: nothing to switch
-        z = state['zarrs'][n]
-        files, size = cb._tree_size(z)
-        confirm_text.object = (
-            f'**Delete the CHROMAS result of "{n}"?**  \nThe folder `{z}` ({files:,} files, {cb._human(size)}) is moved '
-            f'into a `_deleted` folder beside it, not erased: move it back to restore it. The dashboard copies of the '
-            f'dataset stay. Making the result again means running CHROMAS again, which takes hours for a long video.  \n'
-            f'Type the dataset name below to confirm.' + use_note)
-        pend.update(kind='zarr', names=[n])
-        lookup_chk.visible, typed_in.visible = False, True
+    def _where(n):
+        return state['found'].get(n, {}).get('where')
+
+    def _ask(kind, names, title, lines, button, note='', typed=False):
+        """Show the confirmation box for one of the actions under the table."""
+        confirm_text.object = f'**{title}**  \n' + '\n'.join(lines) + (f'  \n{note}' if note else '')
+        pend.update(kind=kind, names=names)
+        lookup_chk.visible, typed_in.visible = kind == 'remove', typed
         typed_in.value = ''
-        confirm_btn.name = 'Yes, delete the .zarr'
+        typed_in.name = 'Type empty to confirm' if typed else typed_in.name
+        confirm_btn.name = button
         confirm_box.visible = True
+
+    def _size(path):
+        return cb._human(cb._tree_size(path)[1])
+
+    def _ask_archive(_):
+        if not archive_in.value.strip():
+            _say('Failed: type the archive folder first (for example a folder on an external drive or the lab server).')
+            return
+        names = [n for n in _selected() if _where(n) == 'here']
+        if not names:
+            _say('Failed: tick datasets whose CHROMAS result is in the CHROMAS output folder (not archived).')
+            return
+        _ask('archive', names, f'Move {len(names)} CHROMAS result(s) to the archive?',
+             [f'- {n} ({_size(state["found"][n]["path"])})' for n in names], 'Yes, archive',
+             f'To `{archive_in.value.strip()}`. On another drive or a server each one is copied, checked, and only then '
+             'removed here. Every tab keeps working; **Restore CHROMAS result** brings it back.')
 
     def _confirm(_):
         kind, names = pend['kind'], list(pend['names'])
         if not kind or not names:
             return
-        if kind == 'zarr':
-            if typed_in.value.strip() != names[0]:
-                _say(f'Nothing deleted: the name typed does not match "{names[0]}".')
-                return
-            z = state['zarrs'].get(names[0])
-
+        if kind == 'archive':
             def run():
-                dest = cb.trash_zarr(z, log=_log)
-                dataset_state.bump()
-                return f'{names[0]}.zarr moved to {dest}. Move it back to restore it.'
-            label = f'Moving the CHROMAS result of {names[0]} to _deleted'
+                for n in names:
+                    cb.archive_result(n, log=_log)
+                    dataset_state.bump()
+                return f'archived {", ".join(names)} to {cb.archive_dir()}.'
+            label = f'Archiving {", ".join(names)}'
         else:
             also = bool(lookup_chk.value)
 
@@ -629,7 +654,8 @@ def datasets_panel(dataset_sel=None):
                 for n in names:
                     cb.remove_dataset(n, also, log=_log)
                 dataset_state.bump()
-                return f'removed {", ".join(names)} from the dashboard (CHROMAS results kept).'
+                return (f'removed {", ".join(names)} from the dashboard (CHROMAS results and settings kept; '
+                        f'Restore CHROMAS result brings them back).')
             label = f'Removing {", ".join(names)} from the dashboard'
         switch_to = pend.get('switch_to') if kind == 'remove' else None
         _close_confirm()
@@ -647,7 +673,7 @@ def datasets_panel(dataset_sel=None):
         _poll()
 
     # each card shows the messages of its own buttons next to them (the status line at the top of the tab is out of
-    # sight when you are down at card 8)
+    # sight when you are down at card 7)
     card_msgs = {c: pn.pane.Alert('', alert_type='info', visible=False, sizing_mode='stretch_width', max_width=sc.HELP_WIDTH)
                  for c in (2, 4, 5, 6, 7, 8)}
     msg_where = {'card': None}
@@ -721,10 +747,9 @@ def datasets_panel(dataset_sel=None):
             elif idle >= 30:
                 text += f' - no new output for {idle // 60}:{idle % 60:02d} (press Stop if this is too long)'
             job_text.object = text
-        for b in (import_btn, extras_btn, slice_btn, cluster_btn, units_btn, area_btn, video_btn):
+        for b in (extras_btn, slice_btn, cluster_btn, units_btn, area_btn, video_btn):
             b.disabled = running or bool(problems)
-        load_btn.disabled = running
-        for b in (remove_btn, zarr_btn, confirm_btn):
+        for b in (remove_btn, archive_btn, restore_btn, send_btn, add_btn, confirm_btn):
             b.disabled = running
         if finished != state['finished'] or dataset_state.version() != state['version']:
             state['finished'], state['version'] = finished, dataset_state.version()
@@ -733,7 +758,7 @@ def datasets_panel(dataset_sel=None):
     poller = dataset_state.poll_while_running(_poll, lambda: _job['running'], period=1500)
 
     # card headers name the ticked dataset(s) their buttons act on
-    ticked_panes = [sc.ticked_label() for _ in range(5)]          # cards 4 to 8
+    ticked_panes = [sc.ticked_label() for _ in range(5)]          # cards 4 to 7 (the last one is unused)
     ppm_label = sc.ticked_label()
 
     def _ticked(*_):
@@ -761,7 +786,6 @@ def datasets_panel(dataset_sel=None):
     slice_reset.on_click(_slice_reset)
     refresh_btn.on_click(_refresh)
     untick_btn.on_click(lambda _: setattr(table, 'selection', []))
-    import_btn.on_click(_at(2, _import))
     extras_btn.on_click(_at(4, _extra('extras')))
     slice_btn.on_click(_at(4, _extra('slice')))
     cluster_btn.on_click(_at(4, _extra('cluster')))
@@ -770,34 +794,70 @@ def datasets_panel(dataset_sel=None):
     video_btn.on_click(_at(6, _video))
     for _t, _s, _b in card_jobs.values():
         _s.on_click(_stop)
-    load_btn.on_click(_at(2, _load))
-    remove_btn.on_click(_at(8, _ask_remove))
+    remove_btn.on_click(_at(2, _ask_remove))
     share_btn.on_click(_at(7, _share))
-    zarr_btn.on_click(_at(8, _ask_zarr))
+    archive_btn.on_click(_at(2, _ask_archive))
+    restore_btn.on_click(_at(2, _restore_ds))
+    send_btn.on_click(_at(2, _send))
+    add_btn.on_click(_at(2, _add))
+    show_removed.param.watch(_refresh, 'value')
+
+    def _set_archive(e):
+        cb.set_archive_dir(e.new)
+        _refresh()
+    archive_in.param.watch(_set_archive, 'value')
     confirm_btn.on_click(_confirm)
     cancel_btn.on_click(_close_confirm)
-    extra_in.param.watch(_refresh, 'value')
     if pn.state.curdoc is not None:
         pn.state.onload(lambda: (_poll(), poller() if _job['running'] else None))   # show a job already going
     _refresh()
     _ticked()
     ppm_label_update()
 
-    setup = (pn.pane.Alert('CHROMAS is not set up, so results cannot be read from .zarr folders (exported results can '
-                           'still be loaded): ' + '; '.join(problems), alert_type='warning', sizing_mode='stretch_width')
-             if problems else pn.pane.Markdown(f'CHROMAS results are looked for in `{st["output_dir"]}`.'))
+    def _where_text():
+        arch = cb.archive_dir()
+        note = ''
+        if arch and not Path(arch).is_dir():
+            note = (' **This archive folder does not exist** (check the spelling, or connect the drive); Archive '
+                    'creates it if the drive is there.')
+        return (f'CHROMAS results are looked for in `{st["output_dir"]}`'
+                + (f' and in the archive folder `{arch}`.' if arch else '.') + note)
+    setup = (pn.pane.Alert('CHROMAS is not set up, so CHROMAS results cannot be read (datasets with a dashboard copy '
+                           'can still be loaded): ' + '; '.join(problems), alert_type='warning', sizing_mode='stretch_width')
+             if problems else pn.pane.Markdown(_where_text()))
+    if not problems:
+        archive_in.param.watch(lambda *_: setattr(setup, 'object', _where_text()), 'value')
     intro = pn.pane.Markdown(
-        'Brings CHROMAS results into the dashboard. **Import from CHROMAS** reads a finished CHROMAS dataset '
-        '(`<name>.zarr`, using the CHROMAS Python), saves areas, positions and the territory picture to '
-        '`processed/chromas_export/<name>/`, and loads them into the database for the CHROMAS tab. **Load exported '
-        'results** only does the last part, for results exported earlier or on another computer. Runs started in the '
-        'card 1 are imported automatically. Tick datasets in the table, then press a button. The dataset you work on in '
-        'the other tabs is chosen in the sidebar; a new import is chosen there by itself.',
+        'The table lists every dataset. **CHROMAS result (.zarr)** shows where its CHROMAS result is: the CHROMAS '
+        'output folder, the archive folder, or empty when there is none. The tabs work from the dashboard\'s own '
+        'tables, with or without it; the extra steps (cards 4 to 6) need it. **Next step** says what to do. Runs '
+        'started in card 1 appear here by themselves. The dataset name is the `.zarr` folder\'s name: never rename one. '
+        'The dataset the other tabs show is chosen in the sidebar.',
         sizing_mode='stretch_width', max_width=sc.HELP_WIDTH)
     H = sc.help_text
-    card2 = sc.card(2, 'Import results', 'Bring finished CHROMAS results into the dashboard.', intro, setup,
-                    pn.Row(extra_in, pn.Column(pn.Spacer(height=22), pn.Row(refresh_btn, untick_btn))), table,
-                    pn.Row(method_sel, pn.Column(pn.Spacer(height=22), pn.Row(import_btn, load_btn))), card_slots[2], kind='setup')
+    card2 = sc.card(2, 'Datasets', 'Every dataset, where its CHROMAS result is, and how good the run is.', intro,
+                    setup, pn.Row(refresh_btn, untick_btn, show_removed), table,
+                    pn.pane.Markdown('**With the ticked datasets:**', margin=(10, 10, 0, 10)),
+                    pn.Row(remove_btn, archive_btn, restore_btn),
+                    pn.Row(send_btn, send_zarr),
+                    pn.Row(add_path, pn.Column(pn.Spacer(height=22), add_btn)),
+                    card_slots[2], confirm_box,
+                    H('- **Remove from Dashboard**: takes the dataset out of the dashboard (its tables and Activation '
+                      'results) and out of this table. Its CHROMAS result and settings are kept: tick **Also show '
+                      'datasets not in the dashboard** to see it again and restore it.\n'
+                      '- **Archive CHROMAS result (.zarr)**: moves the CHROMAS result to the archive folder below '
+                      '(another drive or a server: copied, checked, then removed here). Every tab keeps working.\n'
+                      '- **Restore CHROMAS result**: brings an archived result back to this PC, and puts the dataset back '
+                      'into the dashboard if it was removed (from its saved tables, else from the result; nothing is '
+                      'rerun).\n'
+                      '- **Send to another computer**: one zip per ticked dataset in `processed\\packages` (opens when '
+                      'ready), with its tables, Activation results, settings and the pixels per mm of its video; tick '
+                      '**include the CHROMAS result** only if the other computer needs the extra steps.\n'
+                      '- **Add from another computer**: type the path of a package (or a folder of packages) copied '
+                      'here, then press it: the dataset arrives ready in every tab. One that already exists here is not '
+                      'overwritten. (**Share datasets (CSV)** in card 7 is different: CSV files for people, not for a '
+                      'dashboard.)'),
+                    archive_in, kind='setup')
     card3 = sc.card(3, 'Pixels per mm', 'Scale of the original video, used by every tab.',
                     H('One value per **original video**, used by every tab (areas in mm², rates, distances and speeds) '
                       'for every dataset made from it, now and later. A crop keeps the pixel size, so cropped copies '
@@ -876,17 +936,8 @@ def datasets_panel(dataset_sel=None):
                       'puts them in one file, a folder each, with `datasets.csv` listing them. The zips go to '
                       '`processed\\shared`, which opens when they are ready.'),
                     kind='output', extra=ticked_panes[3])
-    card8 = sc.card(8, 'Remove datasets', 'Take datasets out of the dashboard, or delete a CHROMAS result.',
-                    pn.Row(remove_btn, zarr_btn),
-                    card_slots[8], confirm_box,
-                    H('**Remove from dashboard** deletes the dataset\'s database rows, exported files and Activation '
-                      'results; its CHROMAS result (.zarr) is kept, so it can be imported again. **Delete CHROMAS result '
-                      '(.zarr)** moves one result folder into a `_deleted` folder (recoverable) and asks you to type its '
-                      'name. Example datasets (named after a folder in `examples/`) are never removed.',
-                      styles={'color': '#a32d2d'}),
-                    kind='danger', extra=ticked_panes[4])
     _place(msg_where['card'] or 2)
     return pn.Column(
-        run_form(), card2, card3, card4, card5, card6, card7, card8,
+        run_form(), card2, card3, card4, card5, card6, card7,
         log_view,
         sizing_mode='stretch_width')

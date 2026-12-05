@@ -19,6 +19,7 @@ import duckdb
 import holoviews as hv
 import numpy as np
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
 
 import chromas_bridge as cb
@@ -621,7 +622,7 @@ def chromas_panel(dataset_sel):
             return pn.pane.Markdown('*No CHROMAS dataset yet. Add one in the **Datasets** tab.*')
         if not _in_db(dataset_id):
             return pn.pane.Alert(f'**{dataset_id}** is not loaded in the database yet. Load it in the **Datasets** tab '
-                                 '(tick it, then "Load exported results" or "Import from CHROMAS").',
+                                 '(tick it, then **Load into dashboard**).',
                                  alert_type='warning', sizing_mode='stretch_width')
         r = _datasets().query('dataset_id == @dataset_id').iloc[0]
         try:                                   # CHROMAS numbers more chromatophores than it measures: say how many it did
@@ -735,7 +736,7 @@ def chromas_panel(dataset_sel):
             if not dataset_id:
                 return pn.pane.Markdown('')
             exp = cv.export_dir(dataset_id)
-            if not (exp / 'areas.csv').exists() or (needs_positions and not (exp / 'centroids.csv').exists()):
+            if not tables.exists(exp / 'areas.csv') or (needs_positions and not tables.exists(exp / 'centroids.csv')):
                 return pn.pane.Markdown('*Needs the exported files with chromatophore positions: import the dataset '
                                         'again in the **Datasets** tab.*')
             try:

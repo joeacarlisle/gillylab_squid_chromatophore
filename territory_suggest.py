@@ -17,19 +17,19 @@ The candidates and their counts are returned too, so the choice can be checked r
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 
 CANDIDATES = (200, 300, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 7500, 10000)
 
 
 def _table(export_dir):
     export_dir = Path(export_dir)
-    c = pd.read_csv(export_dir / 'centroids.csv')
+    c = tables.read(export_dir / 'centroids.csv')
     if 'territory_px' not in c.columns or c['territory_px'].isna().all():
-        raise ValueError('this dataset has no territory sizes; import it again in card 2')
+        raise ValueError('this dataset has no territory sizes; load it into the dashboard again in card 2')
     chunk = c['chunk'].min()
     c = c[(c['chunk'] == chunk) & (c['territory_px'] > 0)]
-    a = pd.read_csv(export_dir / 'areas.csv', usecols=['chunk', 'chromatophore', 'area'])
+    a = tables.read(export_dir / 'areas.csv', columns=['chunk', 'chromatophore', 'area'])
     a = a[a['chunk'] == chunk]
     stats = a.groupby('chromatophore')['area'].agg(peak='max', found=lambda s: float((s > 0).mean()))
     m = c.merge(stats, left_on='chromatophore', right_index=True, how='left').fillna({'peak': 0, 'found': 0})

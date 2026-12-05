@@ -15,6 +15,7 @@ import panel as pn
 
 import chromas_activation as ca
 import chromas_bridge as cb
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 
 _version = {'n': 0, 'last': None}
 _lock = threading.Lock()
@@ -63,7 +64,7 @@ def status(name):
     exp = ca.EXPORT_DIR / name if name else None
     return {'in_db': bool(name) and any(r[0] == name for r in cb.list_datasets()),
             'exported': bool(exp) and (exp / 'info.json').exists(),
-            'positions': bool(exp) and (exp / 'centroids.csv').exists(),
+            'positions': bool(exp) and tables.exists(exp / 'centroids.csv'),
             'analysed': bool(name) and (ca.OUT_DIR / name / 'summary.json').exists()}
 
 

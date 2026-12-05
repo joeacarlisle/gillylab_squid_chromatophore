@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 
 import chromas_activation as ca
 import chromas_bridge as cb
@@ -161,8 +162,8 @@ def dataset_info(name, db=None):
     attrs = info.get('attrs', {})
     db = (db or {}).get(name, {})
     measured = ''
-    if (exp / 'areas.csv').exists():
-        a = pd.read_csv(exp / 'areas.csv', usecols=['chromatophore', 'area'])
+    if tables.exists(exp / 'areas.csv'):
+        a = tables.read(exp / 'areas.csv', columns=['chromatophore', 'area'])
         measured = int((a.groupby('chromatophore')['area'].max() > 0).sum())
     s = summ.get('settings', {})
     ppm, ppm_src = ps.px_per_mm(name)        # the original video's value (the one every tab uses)
@@ -337,14 +338,14 @@ def _numbered_pictures(name):
     territories_coloured.png, the territory map in colour and numbered, for viewing."""
     exp, act = cb.EXPORT_DIR / name, ca.OUT_DIR / name
     out = {}
-    if (exp / 'centroids.csv').exists():
-        cent = _first_chunk(pd.read_csv(exp / 'centroids.csv'))
+    if tables.exists(exp / 'centroids.csv'):
+        cent = _first_chunk(tables.read(exp / 'centroids.csv'))
         if len(cent):
             out['pictures/overlay.png'] = _numbered_png(exp / 'overlay.png', cent, fade=0.4)
             if (exp / 'territories.png').exists():
                 out['pictures/territories_coloured.png'] = _coloured_territories(exp / 'territories.png', cent)
-    if (act / 'pathways.png').exists() and (act / 'chromatophores.csv').exists():
-        tab = _first_chunk(pd.read_csv(act / 'chromatophores.csv'))
+    if (act / 'pathways.png').exists() and tables.exists(act / 'chromatophores.csv'):
+        tab = _first_chunk(tables.read(act / 'chromatophores.csv'))
         if 'used' in tab.columns:
             tab = tab[tab['used'].astype(str).str.lower() == 'true']
         if len(tab):
@@ -355,9 +356,9 @@ def _numbered_pictures(name):
 def _members(name):
     """(path in the package, file on disk) of everything shared for one dataset."""
     exp, act = cb.EXPORT_DIR / name, ca.OUT_DIR / name
-    out = [(f'export/{p.relative_to(exp).as_posix()}', p) for p in sorted(exp.rglob('*.csv'))]
-    if act.is_dir():
-        out += [(f'activation/{p.name}', p) for p in sorted(act.glob('*.csv'))]
+    # the dashboard keeps its tables as Parquet; the package gets them as CSV (converted while the zip is written)
+    out = [(f'export/{n}', p) for n, p in tables.list_tables(exp).items()]
+    out += [(f'activation/{n}', p) for n, p in tables.list_tables(act, recursive=False).items()]
     out += [(f'pictures/{n}', exp / n) for n in PICTURES if (exp / n).exists()]
     out += [(f'pictures/activation_{n}', act / n) for n in ACTIVATION_PICTURES if (act / n).exists()]
     return out
@@ -425,6 +426,8 @@ def _write_dataset(zf, name, prefix, db):
     for arc, f in members:
         if arc in numbered:
             zf.writestr(prefix + arc, numbered[arc])
+        elif arc.endswith('.csv'):
+            zf.writestr(prefix + arc, tables.csv_text(f))
         else:
             zf.write(f, prefix + arc)
     for arc, png in numbered.items():           # pictures made only for the package (territories_coloured.png)

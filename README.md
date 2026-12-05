@@ -85,6 +85,8 @@ This does not change your default Python. In Setup below, you select 3.13 for th
 
 Python 3.13 is required (see above). All dependencies, including OpenCV and a bundled ffmpeg, are declared in `pyproject.toml` and installed from PyPI when you run `pip install -e .` - no manual download required.
 
+**Updating an existing install:** after pulling a new version, run `pip install -e .` again in the activated `.venv` (or `setup.bat`), so new dependencies are installed.
+
 ### Getting Started
 
     git clone https://github.com/joeacarlisle/gillylab_squid_chromatophore.git
@@ -164,7 +166,7 @@ The sidebar shows the chosen **CHROMAS dataset** and how far it is (in the datab
 | Tab | What it is for |
 |---|---|
 | **Video** | Check codec, frame rate and exact frame count, place and check a crop, and cut or convert the video for CHROMAS with ffmpeg. The original is never changed. |
-| **Datasets** | Numbered cards in workflow order, each with a coloured strip by kind of action (blue: set up and bring in; teal: CHROMAS processing; green: share; red: removes data): **1 Run CHROMAS** (shared settings, then **1a** the new method with the colour picker and **1b** the original method with CHROMAS's own window), **2 Import results** (the dataset table), **3 Pixels per mm** (per original video), **4 Extra CHROMAS steps** (quality checks, slice step, grouping, motor units; **4a** motion-marker limits), **5 Measure areas again**, **6 Quality-control video**, **7 Share datasets (CSV)** and **8 Remove datasets**. A card's header names the ticked dataset its buttons act on, and a job's progress and result appear in the card whose button started it. The table lists every dataset with its next step and how good the run is: chromatophores measured out of numbered (in total and per chunk), median area per chunk, whether the chunks agree, frames in focus, the lookup table used, and which later steps are done (columns show yes or no; stale means a step was run before the areas were measured again). |
+| **Datasets** | Numbered cards in workflow order, each with a coloured strip by kind of action (blue: set up and bring in; teal: CHROMAS processing; green: share; red: removes data): **1 Run CHROMAS** (shared settings, then **1a** the new method with the colour picker and **1b** the original method with CHROMAS's own window), **2 Datasets** (the table, with each dataset's CHROMAS result location; under it **Remove from Dashboard**, **Archive CHROMAS result (.zarr)**, **Restore CHROMAS result**, **Send to another computer**, **Add from another computer** and the archive folder), **3 Pixels per mm** (per original video), **4 Extra CHROMAS steps** (quality checks, slice step, grouping, motor units; **4a** motion-marker limits), **5 Measure areas again**, **6 Quality-control video** and **7 Share datasets (CSV)**. A card's header names the ticked dataset its buttons act on, and a job's progress and result appear in the card whose button started it. The table lists every dataset with its next step and how good the run is: chromatophores measured out of numbered (in total and per chunk), median area per chunk, whether the chunks agree, frames in focus, the lookup table used, and which later steps are done (columns show yes or no; stale means a step was run before the areas were measured again). |
 | **Chromatophores** | A map of the chromatophores coloured by a measure (click one, or drag a box, to plot it); the area of each over time (**Sort the list by**: **Hand picked**, the default: empty at first, it lists the chromatophores you click on the map, in number order, kept for each dataset; nothing is highlighted (plotted) until you pick it in the list or on the map, a second click takes it off the graph but keeps it listed, and **Clear graph** empties the list; or biggest change in px, biggest change for its size, largest at rest, which only reorder the list: what is highlighted stays highlighted, and **Plot top 10** (next to Clear graph, hidden for Hand picked) chooses their top 10; areas in mm² by default) and a heat map; histograms of resting size, largest expansion and time expanded; groups that move together; flower plots (after the slice step); and quality checks: focus over time, pigment coverage, registration between chunks, sample frames next to their segmentation, and overlay videos. |
 | **Activation** | Activation events per chromatophore, whether neighbours are activated together, wave speed and direction, and a replay next to the video (see below). |
 | **Training** | Train a random forest or fine-tune the neural network on frames you paint by hand, step by step as in [docs/TRAINING_THE_NETWORK.md](docs/TRAINING_THE_NETWORK.md), in five sections with pictures along the way: **1** frames from a video in the CHROMAS data folder (shown before saving; frames not needed can be removed), **2** drafts from a lookup table, corrected in **Microsoft Paint** (frame, paint and mask side by side), **3** masks, **4** training: a random forest (**Quick**: one forest of 32 trees in minutes, or the full settings search of `chromas train`, hours; crop squares shown on each frame and chosen by clicking; progress bar and Stop) or the network, **5** scores on the test frames against lookup, and putting the model in the Run CHROMAS form. |
@@ -198,6 +200,26 @@ CHROMAS lives in its own project, `gillylab_chromas` (Python 3.12, its own `.ven
     video  --chromas run-->  output/<name>.zarr  -->  exported files  -->  processed/gl_chromas.duckdb  -->  dashboard
 
 The CHROMAS results have their own database file because the dashboard holds `gl_chromatophore.duckdb` (Signal) open read-only, and DuckDB does not allow another process to write to a file that is open. The location of the CHROMAS project is `[chromas] home` in `config.defaults.toml` (default `../gillylab_chromas`, next to this folder; the environment variable `GL_CHROMAS_HOME` overrides it).
+
+### Datasets: remove, archive, restore
+
+The table in card 2 lists every dataset in the dashboard (tick **Also show datasets not in the dashboard** to list removed ones and results not loaded yet, for restoring). Its **CHROMAS result (.zarr)** column shows where the dataset's CHROMAS result is: the CHROMAS output folder, the archive folder (set under the table), or empty when there is none. The tabs work from the dashboard's own tables (`processed/chromas_export/<name>/`, Parquet, plus the database), with or without the CHROMAS result; the extra steps (cards 4 to 6) need it. Three buttons under the table act on the ticked datasets:
+
+| Button | CHROMAS result | Dashboard tables | Undo |
+|---|---|---|---|
+| **Remove from Dashboard** | kept | deleted, with the Activation results; settings kept | **Restore CHROMAS result** (it is made again from the result; then rerun Activation) |
+| **Archive CHROMAS result (.zarr)** | moved to the archive folder (another drive or a server: copied, checked, then removed here) | kept: every tab works | **Restore CHROMAS result** |
+| **Restore CHROMAS result** | an archived result comes back to the output folder | loaded again if it was removed (nothing is rerun) | — |
+
+The dataset name is the `.zarr` folder's name, and the dashboard tables, settings and Activation results all use it: never rename a `.zarr`. A typical cycle for one video: run CHROMAS, do the extra steps and Activation, share, then **Archive CHROMAS result**.
+
+### Moving datasets to another computer
+
+Under the Datasets table, **Send to another computer** writes one zip per ticked dataset to `processed\packages` (the folder opens when they are ready). A package holds what another dashboard needs to show the dataset in every tab: its tables (Parquet), pictures and quality checks, Activation results, each tab's saved settings, the pixels per mm and run settings of its original video, and the record of the Video-tab copy CHROMAS ran on. Tick **include the CHROMAS result** to add its `.zarr` too (large; needed there only for the extra steps: slice, grouping, motor units, QC videos, measuring areas again).
+
+On the other computer, copy the zip anywhere (USB drive, Drive, server), type its path (or a folder of packages) in **Package from another computer** and press **Add from another computer**. Every part goes to its place and the dataset is loaded. A dataset that already exists there is not overwritten (Remove from Dashboard first to replace it); a video whose pixels per mm is already set there keeps that computer's value, and the log says so if the package's differs.
+
+**Share datasets (CSV)** (card 7) is for people (Excel, R, Python); packages are for dashboards.
 
 ### Activation, neighbours and waves
 
@@ -293,7 +315,9 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 |   paint_edit.py                       Training tab: opens a frame in Microsoft Paint ready to correct and brings the paint back
 |   rf_quick_train.py                   Training tab: a quick random forest (32 trees, no settings search; CHROMAS environment)
 |   rf_keep_small.py                    squid MODIFICATION of CHROMAS's forest run: keeps small chromatophores (CHROMAS environment)
-|   share_datasets.py                   Share datasets (CSV) button: zips of a dataset's CSV files with a README for students
+|   share_datasets.py                   Share datasets (CSV) button: zips of a dataset's tables as CSV with a README for students
+|   table_files.py                      reads and writes the dashboard's tables (Parquet; CSV only for sharing)
+|   dataset_packages.py                 Send to / Add from another computer: dataset packages for another dashboard
 |   rf_training_view.py                 helpers of the Training tab (training sets, videos, lookup tables, models)
 |   video_view.py, video_prep.py        the Video tab and the ffmpeg / ffprobe steps behind it
 |   chromas_view.py                     the Chromatophores tab and the Run CHROMAS form
@@ -322,7 +346,7 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 |       jeb114157_video1..4.mp4/.toml   real test clips (Rosen et al. 2015) and their ROIs
 +---processed                           created automatically on first run
 |       gl_chromas.duckdb               CHROMAS results
-|       chromas_export/<dataset>/       CSV files exported from CHROMAS (areas, focus, centroids), outline picture, info.json
+|       chromas_export/<dataset>/       Parquet tables exported from CHROMAS (areas, focus, centroids), outline picture, info.json
 |       chromas_activation/<dataset>/   results of chromas_activation.py
 |       gl_chromatophore.duckdb         Signal results (separate file)
 |       <video_id>_roi_preview.png      Signal: first frame with the ROI boxes drawn on it
@@ -342,7 +366,8 @@ The window length and the thresholds are in `config.defaults.toml`; a video's ow
 **CHROMAS analysis**
 
 * **chromas_bridge.py** - Starts CHROMAS (installed in `gillylab_chromas`) as a separate process, starts the export step, and loads the results into `processed/gl_chromas.duckdb`.
-* **chromas_export.py** - Reads a CHROMAS Zarr dataset and writes CSV, PNG and JSON files. It runs in the CHROMAS environment, not this one.
+* **chromas_export.py** - Reads a CHROMAS Zarr dataset and writes Parquet tables, PNG and JSON files. It runs in the CHROMAS environment, not this one, which needs `pyarrow` (in `gillylab_chromas/requirements.txt`).
+* **table_files.py** - Reads and writes the dashboard's tables as Parquet (pyarrow). Shared zips get them as CSV.
 * **chromas_view.py** - Card 1 of the Datasets tab (Run CHROMAS: shared settings, 1a and 1b), and the Chromatophores tab: plots of the chromatophore areas.
 * **video_view.py**, **video_prep.py** - The Video tab (the first tab). **Check video** (codec, size, frame rate, exact frame count), **Show full frame / Show frame with crop / Show 4 frames / Check crop** (place the crop; the **Preview time** slider chooses the frame), **Make H.264 copy and check it** (an H.264 `.mp4`, optionally cropped or trimmed, written to the CHROMAS data folder and checked against the original; a record with the checksum of the original goes to `processed/video_prep/`), and **Make clicking copy at the preview time** (a copy whose first frame is the frame at the preview time, optionally reversed, for clicking lookup colours on large chromatophores; use it only for clicking). The original is never changed.
 * **chromas_activation.py** - Finds activation events in the CHROMAS areas, decides whether neighbouring chromatophores are activated together (permutation test), and measures the speed and direction of waves. See *Activation, neighbours and waves*.
@@ -382,14 +407,14 @@ Joe Carlisle - joeacarlisle@gmail.com
 
 ## Where the data lives
 
-Four formats, each for one job. Every kind of data has **one home** (its source of truth); everything else is a copy
+Four formats, each for one job: **Zarr** (CHROMAS's results), **Parquet** (every table the dashboard keeps), **JSON** (settings and records) and **CSV** (only in what is shared, and in downloads). Every kind of data has **one home** (its source of truth); everything else is a copy
 or a record, and the copies can always be made again from the home.
 
 | Kind of data | Home (source of truth) | Copies and records |
 |---|---|---|
 | CHROMAS's own results (segmentation, registration, per-frame data) | `<CHROMAS output>/<dataset>.zarr` (Zarr, written by CHROMAS) | none; the extra steps (slice, grouping, motor units, QC video, areas again) read it |
-| Measurements: areas, positions, focus, quality checks | `processed/chromas_export/<dataset>/` (CSV, plus `info.json` and `run_info.json`: how it was made) | **DuckDB** `processed/gl_chromas.duckdb` is a working copy for fast plots; **Load exported results** rebuilds it from the CSVs, so a broken database loses nothing |
-| Activation results | `processed/chromas_activation/<dataset>/` (CSV, `summary.json`) | the summary also records the pixels per mm and settings that analysis used |
+| Measurements: areas, positions, focus, quality checks | `processed/chromas_export/<dataset>/` (Parquet, plus `info.json` and `run_info.json`: how it was made) | **DuckDB** `processed/gl_chromas.duckdb` is a working copy for fast plots; **Restore CHROMAS result** (after Remove from Dashboard) rebuilds it, so a broken database loses nothing |
+| Activation results | `processed/chromas_activation/<dataset>/` (Parquet, `summary.json`) | the summary also records the pixels per mm and settings that analysis used |
 | Pixels per mm | `processed/recordings/<original video>.json` only (set in card 3 of the **2 Datasets** tab for any video, or in card 1 for a video that has none yet) | read by every tab; nothing else stores it |
 | Run settings that work for a video: focus threshold, min chunk, min. territory area, border, mask widening | the same `processed/recordings/<original video>.json` (`chromas_run`) | filled into card 1 (Run CHROMAS) and card 5 (Measure areas again) |
 | Each tab's settings for a dataset | `processed/settings/<dataset>/<tab>.json` only | a tab with nothing saved uses its defaults |
@@ -399,9 +424,8 @@ or a record, and the copies can always be made again from the home.
 **Rules of thumb**
 - Change a value only where it lives (the dashboard does this for you): never edit a copy such as the database, a
   snapshot or a shared zip.
-- To move a dataset to another computer, copy its `processed/chromas_export/<dataset>/` folder (and its `.zarr` if the
-  extra steps are needed), plus `processed/recordings/` and `processed/settings/<dataset>/`, then press **Load exported
-  results**.
+- To move a dataset to another computer, use **Send to another computer** and **Add from another computer** under the
+  Datasets table (see *Moving datasets to another computer*).
 - Older places that held pixels per mm (a dataset's `calibration.json`, the value inside an Activation summary) are
   no longer read; their values were checked and are in the recording files.
 - `processed/gl_chromatophore.duckdb` belongs to the Signal add-on (Part 2); it is made from the videos in `videos/` by

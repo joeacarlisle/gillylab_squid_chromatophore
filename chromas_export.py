@@ -1,7 +1,9 @@
-"""Export CHROMAS results (a Zarr dataset) to plain CSV/PNG/JSON files.
+"""Export CHROMAS results (a Zarr dataset) to Parquet tables and PNG/JSON files.
 
 This script runs in the CHROMAS environment (gillylab_chromas\\.venv), because only that environment
-has zarr 2.x.  It does not import anything from this project.  chromas_bridge.py starts it:
+has zarr 2.x.  From this project it imports only table_files.py (pandas only).  The tables below are named by their old
+CSV names; each is written as <name>.parquet (table_files.write), with pyarrow (gillylab_chromas/requirements.txt).
+chromas_bridge.py starts it:
 
     <chromas python> chromas_export.py DATASET.zarr OUT_DIR
 
@@ -52,6 +54,8 @@ import argparse
 import json
 import sys
 from pathlib import Path
+
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 
 FALLBACK_FPS = 20.0
 
@@ -186,15 +190,15 @@ def export(dataset, out_dir):
         raise SystemExit("No chunk has 'areas'. Run the 'area' step first (chromas run does it).")
 
     all_areas = pd.concat(frames_out, ignore_index=True)
-    all_areas.to_csv(out / 'areas.csv', index=False)
-    focus_df.to_csv(out / 'focus.csv', index=False)
+    tables.write(all_areas, out / 'areas.csv', index=False)
+    tables.write(focus_df, out / 'focus.csv', index=False)
     if cent_out:
-        pd.concat(cent_out, ignore_index=True).to_csv(out / 'centroids.csv', index=False, float_format='%.2f')
+        tables.write(pd.concat(cent_out, ignore_index=True), out / 'centroids.csv', index=False, float_format='%.2f')
     else:
         print('centroids.csv not written: no chunk has a cleanqueen label image', file=sys.stderr)
     info = {'dataset': str(dataset), 'fps': fps, 'fps_source': fps_source, 'n_chunks': len(chunk_rows),
             'n_chromatophores': int(n_chrom), 'n_frames': int(all_areas[['chunk', 'frame']].drop_duplicates().shape[0]),
-            'chunks': chunk_rows, 'centroids': 'centroids.csv' if cent_out else None, 'overlay': 'overlay.png' if overlay_done else None,
+            'chunks': chunk_rows, 'centroids': 'centroids.parquet' if cent_out else None, 'overlay': 'overlay.png' if overlay_done else None,
             'synthetic': bool(attrs.get('synthetic', False)), 'attrs': attrs}
     (out / 'info.json').write_text(json.dumps(info, indent=2), encoding='utf-8')
     n_measured = int(all_areas[all_areas['area'] > 0]['chromatophore'].nunique())
@@ -256,8 +260,7 @@ def export_extras(dataset, out_dir, log=print):
                 for k, fr in enumerate(block):
                     rows.append((int(name.split('_')[1]), f0 + k, 100.0 * float(fr.mean())))
         if rows:
-            pd.DataFrame(rows, columns=['chunk', 'frame', 'coverage_pct']).to_csv(out / 'coverage_by_frame.csv',
-                                                                                  index=False, float_format='%.3f')
+            tables.write(pd.DataFrame(rows, columns=['chunk', 'frame', 'coverage_pct']), out / 'coverage_by_frame.csv', index=False, float_format='%.3f')
             ok = True
         return ok
 
@@ -268,8 +271,7 @@ def export_extras(dataset, out_dir, log=print):
             return False
         m = np.asarray(st['reprojection_error'][...], dtype=float)
         i, j = np.indices(m.shape)
-        pd.DataFrame({'src_chunk': i.ravel(), 'trg_chunk': j.ravel(), 'value': m.ravel()}).to_csv(
-            out / 'registration_error.csv', index=False, float_format='%.4f')
+        tables.write(pd.DataFrame({'src_chunk': i.ravel(), 'trg_chunk': j.ravel(), 'value': m.ravel()}), out / 'registration_error.csv', index=False, float_format='%.4f')
         return True
 
     def tracking():
@@ -288,9 +290,8 @@ def export_extras(dataset, out_dir, log=print):
                          float(np.percentile(step, 99)), float(step.max()), float(np.nanmax(drift)),
                          float(np.mean(step > 5))))
         if rows:
-            pd.DataFrame(rows, columns=['chunk', 'n_points', 'n_frames', 'step_median_px', 'step_p99_px', 'step_max_px',
-                                        'drift_max_px', 'share_steps_over_5px']).to_csv(
-                out / 'tracking_points.csv', index=False, float_format='%.4g')
+            tables.write(pd.DataFrame(rows, columns=['chunk', 'n_points', 'n_frames', 'step_median_px', 'step_p99_px', 'step_max_px',
+                                        'drift_max_px', 'share_steps_over_5px']), out / 'tracking_points.csv', index=False, float_format='%.4g')
         else:
             notes['tracking'] = 'no tracked points in the dataset (registration has not run)'
         return bool(rows)
@@ -342,7 +343,7 @@ def export_extras(dataset, out_dir, log=print):
                                                 np.asarray(g['warped_cleanqueen'][0]))
                 rows += [(i, int(c), 'detected at export (CHROMAS defaults)') for c in mm]
         if rows:
-            pd.DataFrame(rows, columns=['chunk', 'chromatophore', 'source']).to_csv(out / 'motion_markers.csv', index=False)
+            tables.write(pd.DataFrame(rows, columns=['chunk', 'chromatophore', 'source']), out / 'motion_markers.csv', index=False)
         return bool(rows)
 
     def slices():
@@ -368,8 +369,7 @@ def export_extras(dataset, out_dir, log=print):
                     rows.append((i, int(c), s_, r, p, (p / r - 1) if r > 0 else np.nan))
             n += 1
         if rows:
-            pd.DataFrame(rows, columns=['chunk', 'chromatophore', 'slice', 'rest_px', 'peak_px', 'expansion']).to_csv(
-                out / 'slices_summary.csv', index=False, float_format='%.3f')
+            tables.write(pd.DataFrame(rows, columns=['chunk', 'chromatophore', 'slice', 'rest_px', 'peak_px', 'expansion']), out / 'slices_summary.csv', index=False, float_format='%.3f')
         else:
             notes['slices'] = 'no slice areas in the dataset: run `chromas slice` on it'
         return n > 0
@@ -400,13 +400,10 @@ def export_extras(dataset, out_dir, log=print):
                     comps += [(i, int(c), k, _i(u)) for k, u in enumerate(il[r]) if _i(u) >= 0]
                     wedges += [(i, int(c), k, _i(u)) for k, u in enumerate(sl[r])]
         if cells:
-            pd.DataFrame(cells, columns=['chunk', 'chromatophore', 'n_components']).to_csv(
-                out / 'motor_unit_cells.csv', index=False)
+            tables.write(pd.DataFrame(cells, columns=['chunk', 'chromatophore', 'n_components']), out / 'motor_unit_cells.csv', index=False)
         if comps:
-            pd.DataFrame(comps, columns=['chunk', 'chromatophore', 'component', 'unit']).to_csv(
-                out / 'motor_unit_components.csv', index=False)
-            pd.DataFrame(wedges, columns=['chunk', 'chromatophore', 'slice', 'unit']).to_csv(
-                out / 'motor_unit_slices.csv', index=False)
+            tables.write(pd.DataFrame(comps, columns=['chunk', 'chromatophore', 'component', 'unit']), out / 'motor_unit_components.csv', index=False)
+            tables.write(pd.DataFrame(wedges, columns=['chunk', 'chromatophore', 'slice', 'unit']), out / 'motor_unit_slices.csv', index=False)
         if not cells:
             notes['motor_units'] = 'no ICA in the dataset: run the motor-unit analysis (after the slice step)'
         elif not comps:
@@ -437,7 +434,7 @@ def export_extras(dataset, out_dir, log=print):
                 rows.append((int(name.split('_')[1]), cid, cls, d[cls] / tot, tot))
         if rows:
             df = pd.DataFrame(rows, columns=['chunk', 'chromatophore', 'colour_class', 'share', 'n_px'])
-            df.to_csv(out / 'colour_classes.csv', index=False, float_format='%.3f')
+            tables.write(df, out / 'colour_classes.csv', index=False, float_format='%.3f')
             if df['colour_class'].nunique() < 2:
                 notes['colour_classes'] = 'the segmentation has one chromatophore class (no colour classes)'
         return bool(rows)
@@ -453,7 +450,7 @@ def export_extras(dataset, out_dir, log=print):
             lab = np.asarray(root['area_clustering']['labels'][...])
             rows = [(-1, k + 1, int(v)) for k, v in enumerate(lab[1:])]
         if rows:
-            pd.DataFrame(rows, columns=['chunk', 'chromatophore', 'cluster']).to_csv(out / 'clusters_chromas.csv', index=False)
+            tables.write(pd.DataFrame(rows, columns=['chunk', 'chromatophore', 'cluster']), out / 'clusters_chromas.csv', index=False)
         else:
             notes['clusters'] = 'no CHROMAS clustering in the dataset (`chromas analyse cluster areas`)'
         return bool(rows)

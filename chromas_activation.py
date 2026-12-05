@@ -49,6 +49,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
+
 import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks, savgol_filter
@@ -104,11 +106,11 @@ def resolve_export(dataset):
     """An export folder from a dataset id or a path."""
     p = Path(dataset)
     folder = p if p.is_dir() else EXPORT_DIR / str(dataset)
-    if not (folder / 'areas.csv').exists():
-        raise FileNotFoundError(f'No CHROMAS export at {folder} (areas.csv missing). Import the dataset first: '
+    if not tables.exists(folder / 'areas.csv'):
+        raise FileNotFoundError(f'No CHROMAS export at {folder} (areas table missing). Import the dataset first: '
                                 f'python chromas_bridge.py import <dataset>.zarr')
-    if not (folder / 'centroids.csv').exists():
-        raise FileNotFoundError(f'{folder} has no centroids.csv (exported before positions were added). Import the '
+    if not tables.exists(folder / 'centroids.csv'):
+        raise FileNotFoundError(f'{folder} has no positions table (exported before positions were added). Import the '
                                 f'dataset again to add it: python chromas_bridge.py import <dataset>.zarr')
     return folder
 
@@ -121,8 +123,8 @@ def load_export(folder):
 
     Read once and kept (the last few exports) until one of its files changes; the callers only read the result."""
     folder = Path(folder)
-    stamp = tuple(f.stat().st_mtime_ns if f.exists() else 0
-                  for f in (folder / 'info.json', folder / 'areas.csv', folder / 'centroids.csv'))
+    stamp = ((folder / 'info.json').stat().st_mtime_ns if (folder / 'info.json').exists() else 0,
+             tables.mtime(folder / 'areas.csv'), tables.mtime(folder / 'centroids.csv'))
     hit = _EXPORT_CACHE.get(str(folder))
     if hit is None or hit[0] != stamp:
         data = _read_export(folder)
@@ -135,8 +137,8 @@ def load_export(folder):
 def _read_export(folder):
     folder = Path(folder)
     info = json.loads((folder / 'info.json').read_text(encoding='utf-8'))
-    areas = pd.read_csv(folder / 'areas.csv')
-    cents = pd.read_csv(folder / 'centroids.csv')
+    areas = tables.read(folder / 'areas.csv')
+    cents = tables.read(folder / 'centroids.csv')
     chunks = {}
     for chunk, a in areas.groupby('chunk'):
         wide = a.pivot(index='frame', columns='chromatophore', values='area').sort_index()
@@ -659,8 +661,9 @@ def analyse(dataset, cfg, out_dir=None, log=print):
     all_prom, cross_rows, sync_rows = [], [], []
     colour = None                 # colour class of each chromatophore, when the export has it (extras/colour_classes.csv)
     cc_file = folder / 'extras' / 'colour_classes.csv'
-    if cc_file.exists() and cc_file.stat().st_size > 2:
-        colour = pd.read_csv(cc_file).set_index(['chunk', 'chromatophore'])['colour_class']
+    cc = tables.read(cc_file)
+    if len(cc):
+        colour = cc.set_index(['chunk', 'chromatophore'])['colour_class']
     rng_new = np.random.default_rng(cfg['seed'] + 1)     # its own stream, so the older tests give the numbers they gave before
     for chunk, (wide, times, cent) in data['chunks'].items():
         rel, rate, table = prepare(wide, cent, fps, cfg)
@@ -747,17 +750,17 @@ def analyse(dataset, cfg, out_dir=None, log=print):
 
     table, events, wv, lk = cat(all_tables), cat(all_events), cat(all_waves), cat(all_links)
     tests_df, prof = pd.DataFrame(tests), cat(all_profiles)
-    table.to_csv(out / 'chromatophores.csv', index=False, float_format='%.4g')
-    events.to_csv(out / 'events.csv', index=False, float_format='%.4g')
-    cat(all_prom).to_csv(out / 'events_prominence.csv', index=False, float_format='%.4g')
+    tables.write(table, out / 'chromatophores.csv', index=False, float_format='%.4g')
+    tables.write(events, out / 'events.csv', index=False, float_format='%.4g')
+    tables.write(cat(all_prom), out / 'events_prominence.csv', index=False, float_format='%.4g')
     cross_df, sync_df = pd.DataFrame(cross_rows), pd.DataFrame(sync_rows)
-    cross_df.to_csv(out / 'detector_agreement.csv', index=False, float_format='%.4g')
-    sync_df.to_csv(out / 'synchrony.csv', index=False, float_format='%.4g')
-    pd.DataFrame(nb_rows).to_csv(out / 'neighbour_pairs.csv', index=False, float_format='%.4g')
-    prof.to_csv(out / 'distance_profile.csv', index=False, float_format='%.4g')
-    tests_df.to_csv(out / 'coupling_tests.csv', index=False, float_format='%.4g')
-    wv.to_csv(out / 'waves.csv', index=False, float_format='%.4g')
-    lk.to_csv(out / 'wave_links.csv', index=False, float_format='%.4g')
+    tables.write(cross_df, out / 'detector_agreement.csv', index=False, float_format='%.4g')
+    tables.write(sync_df, out / 'synchrony.csv', index=False, float_format='%.4g')
+    tables.write(pd.DataFrame(nb_rows), out / 'neighbour_pairs.csv', index=False, float_format='%.4g')
+    tables.write(prof, out / 'distance_profile.csv', index=False, float_format='%.4g')
+    tables.write(tests_df, out / 'coupling_tests.csv', index=False, float_format='%.4g')
+    tables.write(wv, out / 'waves.csv', index=False, float_format='%.4g')
+    tables.write(lk, out / 'wave_links.csv', index=False, float_format='%.4g')
     # the wide tables: one column per chromatophore
     _wide_tables(data, table, cfg, out)
     first_chunk = min(data['chunks']) if data['chunks'] else 0
@@ -819,8 +822,8 @@ def _wide_tables(data, table, cfg, out):
         c.index = w.columns
         cents.append(c)
     if cols:
-        pd.concat(cols, axis=1).to_csv(out / 'areas_wide.csv', float_format='%.5g')
-        pd.concat(cents).T.to_csv(out / 'centroids_wide.csv', float_format='%.2f')
+        tables.write(pd.concat(cols, axis=1), out / 'areas_wide.csv', float_format='%.5g', index=True)
+        tables.write(pd.concat(cents).T.rename_axis('coordinate'), out / 'centroids_wide.csv', float_format='%.2f', index=True)
 
 
 def summarise(dataset_id, data, cfg, table, events, tests, wv):
@@ -945,9 +948,9 @@ def make_synthetic(out, coupled=True, seed=3, flash=False):
     rows = pd.DataFrame({'chunk': 0, 'frame': np.repeat(np.arange(len(t)), n), 'orig_frame': np.repeat(np.arange(len(t)), n),
                          't_s': np.repeat(t, n), 'chromatophore': np.tile(np.arange(1, n + 1), len(t)),
                          'area': np.round(areas.ravel())})
-    rows.to_csv(out / 'areas.csv', index=False)
-    pd.DataFrame({'chunk': 0, 'chromatophore': np.arange(1, n + 1), 'x_px': xy[:, 0], 'y_px': xy[:, 1],
-                  'territory_px': 900}).to_csv(out / 'centroids.csv', index=False, float_format='%.2f')
+    tables.write(rows, out / 'areas.csv', index=False)
+    tables.write(pd.DataFrame({'chunk': 0, 'chromatophore': np.arange(1, n + 1), 'x_px': xy[:, 0], 'y_px': xy[:, 1],
+                  'territory_px': 900}), out / 'centroids.csv', index=False, float_format='%.2f')
     info = {'dataset': str(out), 'fps': fps, 'fps_source': 'synthetic', 'n_chunks': 1, 'n_chromatophores': n,
             'n_frames': len(t), 'chunks': [{'chunk': 0, 'start_frame': 0, 'n_frames': len(t), 'n_chromatophores': n}],
             'overlay': None, 'synthetic': True, 'attrs': {'synthetic': True}}
@@ -967,7 +970,7 @@ def run_example(cfg, log=print):
         log(f'\n=== {name} ===')
         out, s = analyse(folder, cfg, log=log)
         tests = {t['measure']: t['p_value'] for t in s['coupling_tests'] if t['measure'] != 'chance_wave_size'}
-        wv = pd.read_csv(out / 'waves.csv') if (out / 'waves.csv').stat().st_size > 1 else pd.DataFrame()
+        wv = tables.read(out / 'waves.csv')
         tw = wv[wv['kind'] == 'travelling'] if len(wv) else wv
         if coupled:
             for w in json.loads((folder / 'truth.json').read_text())['waves']:

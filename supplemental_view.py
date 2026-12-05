@@ -35,6 +35,7 @@ import warnings
 import holoviews as hv
 import numpy as np
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
 from bokeh.palettes import Turbo256
 from scipy.cluster.hierarchy import fcluster, linkage
@@ -697,7 +698,7 @@ def supplemental_panel(dataset_sel):
             if not dataset_id:
                 return pn.pane.Markdown('')
             exp = cv.export_dir(dataset_id)
-            if not (exp / 'areas.csv').exists() or not (exp / 'centroids.csv').exists():
+            if not tables.exists(exp / 'areas.csv') or not tables.exists(exp / 'centroids.csv'):
                 return pn.pane.Markdown('*Needs the exported files with chromatophore positions: import the dataset '
                                         'again in the **Datasets** tab.*')
             try:

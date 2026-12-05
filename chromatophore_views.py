@@ -15,12 +15,12 @@ were drawn with no width by Bokeh 3.9.
 import functools
 import json
 import weakref
-from pathlib import Path
 
 import cv2
 import holoviews as hv
 import numpy as np
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
 import section_card as sc
 from scipy.cluster.hierarchy import fcluster, leaves_list, linkage
@@ -72,13 +72,8 @@ AREA_UNITS = ('pixels', 'mm²')
 
 
 def _read(path):
-    path = Path(path)
-    if not path.exists() or path.stat().st_size < 2:
-        return pd.DataFrame()
-    try:
-        return pd.read_csv(path)
-    except pd.errors.EmptyDataError:
-        return pd.DataFrame()
+    """An exported table (Parquet, or the CSV of an older export); empty when missing."""
+    return tables.read(path)
 
 
 @functools.lru_cache(maxsize=8)
@@ -99,8 +94,7 @@ def _load(dataset, stamp):
 
 def load(dataset):
     """Cached per dataset; re-read when its export changes."""
-    p = export_dir(dataset) / 'areas.csv'
-    return _load(dataset, p.stat().st_mtime if p.exists() else 0)
+    return _load(dataset, tables.mtime(export_dir(dataset) / 'areas.csv'))
 
 
 def measures(d):
@@ -560,7 +554,7 @@ def _choose(cells_sel, ids):
 
 def group_methods(dataset):
     opts = ['Affinity propagation (as CHROMAS)', 'Hierarchical (Ward)']
-    if (extras_dir(dataset) / 'clusters_chromas.csv').exists():
+    if tables.exists(extras_dir(dataset) / 'clusters_chromas.csv'):
         opts.insert(0, 'CHROMAS (computed by chromas)')
     return opts
 

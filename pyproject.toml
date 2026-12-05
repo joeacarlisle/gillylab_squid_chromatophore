@@ -13,6 +13,8 @@ dependencies = [
     "pandas~=3.0.3",
     "scipy~=1.18.0",
     "duckdb~=2.0.0",   # the database file format changes between major versions; a 2.0 file cannot be opened by 1.x
+    # Parquet files for the dashboard's tables (tables.py); CSV only in shared zips
+    "pyarrow~=25.0",
     # Video reading (headless build: no GUI libraries needed)
     "opencv-python-headless~=5.0.0",
     # Bundled ffmpeg, used only to write the synthetic demo video as H.264 (plays in every browser)
@@ -47,4 +49,6 @@ py-modules = [
     "customized_view",
     "params_store",
     "ppm_control",
+    "table_files",
+    "dataset_packages",
 ]

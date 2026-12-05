@@ -20,6 +20,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
 
 import chromas_activation as ca
@@ -267,13 +268,8 @@ class Replay:
 
 
 def ca_read_csv(path):
-    path = Path(path)
-    if not path.exists() or path.stat().st_size < 2:
-        return pd.DataFrame()
-    try:
-        return pd.read_csv(path)
-    except pd.errors.EmptyDataError:
-        return pd.DataFrame()
+    """A results table (Parquet, or the CSV of older results); empty when missing."""
+    return tables.read(path)
 
 
 # ── The panel ───────────────────────────────────────────────────────────────────

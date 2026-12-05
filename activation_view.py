@@ -19,6 +19,7 @@ from pathlib import Path
 import holoviews as hv
 import numpy as np
 import pandas as pd
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
 import section_card as sc
 
@@ -54,7 +55,7 @@ def _datasets():
     """Imported CHROMAS datasets (export folders), newest first."""
     if not ca.EXPORT_DIR.exists():
         return []
-    dirs = [d for d in ca.EXPORT_DIR.iterdir() if (d / 'areas.csv').exists()]
+    dirs = [d for d in ca.EXPORT_DIR.iterdir() if tables.exists(d / 'areas.csv')]
     return [d.name for d in sorted(dirs, key=lambda d: d.stat().st_mtime, reverse=True)]
 
 
@@ -97,13 +98,8 @@ def _movement_order(res, ev):
 
 
 def _read_csv(path):
-    path = Path(path)
-    if not path.exists() or path.stat().st_size < 2:
-        return pd.DataFrame()
-    try:
-        return pd.read_csv(path)
-    except pd.errors.EmptyDataError:
-        return pd.DataFrame()
+    """A results table (Parquet, or the CSV of older results); empty when missing."""
+    return tables.read(path)
 
 
 def _result_dir(dataset):
@@ -448,7 +444,7 @@ def activation_panel(dataset_sel):
                 'again in the **Datasets** tab (it needs the CHROMAS result, `' + ds + '.zarr`).',
                 alert_type='warning', sizing_mode='stretch_width')]
             return
-        if not (export / 'centroids.csv').exists():
+        if not tables.exists(export / 'centroids.csv'):
             results.objects = [pn.pane.Alert(
                 f'**{ds}** was imported before chromatophore positions were exported, so it cannot be analysed yet. '
                 'Import it again in the **Datasets** tab (it needs the CHROMAS result, `' + ds + '.zarr`).', alert_type='warning',
@@ -465,7 +461,7 @@ def activation_panel(dataset_sel):
         cells_sel.value = top[:4]
         def lazy(title, make, label):
             return cv.lazy_card(title, lambda: _timed(label, make))
-        stale = (res / 'summary.json').stat().st_mtime < (export / 'areas.csv').stat().st_mtime
+        stale = (res / 'summary.json').stat().st_mtime < tables.mtime(export / 'areas.csv')
         # the results were computed with the pixels per mm of their analysis; warn when it has changed since
         try:
             summ = json.loads((res / 'summary.json').read_text(encoding='utf-8'))
@@ -505,7 +501,7 @@ def activation_panel(dataset_sel):
         if (res / 'pathways.png').exists():
             items.append(lazy('Neighbours and pathway links (first chunk)', lambda: _region_png(res / 'pathways.png', res),
                               'pathway map'))
-        files = ', '.join(p.name for p in sorted(res.iterdir()) if p.suffix == '.csv')
+        files = ', '.join(p.name for p in tables.list_tables(res, recursive=False).values())
         items.append(pn.pane.Markdown(f'*All results are in `{res}`: {files}.*'))
         results.objects = items
 
@@ -529,8 +525,10 @@ def activation_panel(dataset_sel):
             dataset_state.bump(select=ds)
             try:                                            # a snapshot of the settings and the main results
                 res = _result_dir(ds)
-                files = {n: (res / n).read_text(encoding='utf-8') for n in
-                         ('summary.json', 'events.csv', 'waves.csv', 'chromatophores.csv') if (res / n).exists()}
+                files = {n: tables.csv_text(res / n, bom=False) for n in
+                         ('events.csv', 'waves.csv', 'chromatophores.csv') if tables.exists(res / n)}
+                if (res / 'summary.json').exists():
+                    files['summary.json'] = (res / 'summary.json').read_text(encoding='utf-8')
                 folder = ps.snapshot(ds, 'activation', {k: w.value for k, w in act_widgets.items()} |
                                      {'px_per_mm': float(ppm.value)}, files,
                                      {'settings': 'the full analysis settings are in summary.json ("settings")'})

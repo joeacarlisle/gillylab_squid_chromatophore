@@ -4,7 +4,7 @@ CHROMAS needs a different Python (3.12) and OpenCV than this project, so it is n
 starts it as a separate process and moves its results into DuckDB:
 
     run     start `chromas run` on a video         ->  <chromas home>/output/<name>.zarr
-    export  start chromas_export.py in the CHROMAS Python  ->  processed/chromas_export/<name>/*.csv
+    export  start chromas_export.py in the CHROMAS Python  ->  processed/chromas_export/<name>/*.parquet
     load    read those files into processed/gl_chromas.duckdb
 
 The CHROMAS results go to their own database file, not to gl_chromatophore.duckdb: the dashboard keeps that one
@@ -31,6 +31,8 @@ import threading
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
+
+import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 
 import duckdb
 
@@ -147,6 +149,11 @@ def check_install(st=None):
         problems.append(f"No virtual environment at {st['home'] / '.venv'}: run setup.bat in that folder")
     elif not st['chromas_exe'].exists():
         problems.append(f"chromas is not installed in {st['home'] / '.venv'}: run setup.bat in that folder")
+    elif not any((d / 'pyarrow').is_dir() for d in (st['python_exe'].parent.parent / 'Lib' / 'site-packages',
+                                                     *st['python_exe'].parent.parent.glob('lib/python3*/site-packages'))):
+        # checked before a run, not after it: the exporter needs pyarrow to write the Parquet tables
+        problems.append(f"pyarrow is not installed in {st['home'] / '.venv'} (the exporter writes Parquet with it): "
+                        f"run setup.bat in that folder, or there: .venv\\Scripts\\pip install pyarrow==25.0.1")
     return problems
 
 
@@ -1019,25 +1026,46 @@ def connect(read_only=False):
     return con
 
 
+def recorded_method(dataset_id, zarr_path=None):
+    """The segmentation method a dataset was made with: as recorded when it was run or loaded (run_info.json of its
+    export), else 'lookup' when its CHROMAS result holds a lookup table, else ''.  (CHROMAS itself does not record the
+    method; only the lookup method leaves a trace in the result.)"""
+    try:
+        m = json.loads((EXPORT_DIR / dataset_id / 'run_info.json').read_text(encoding='utf-8')).get('method')
+        if m:
+            return m
+    except (OSError, ValueError):
+        pass
+    if zarr_path and any(Path(zarr_path).glob('chunk_*/lookup_table')):
+        return 'lookup'
+    return ''
+
+
 def load_into_duckdb(dataset_id, export_dir, video_path=None, zarr_path=None, method=None):
-    """Replace this dataset's rows in gl_chromas.duckdb with the exported files (one transaction)."""
+    """Replace this dataset's rows in gl_chromas.duckdb with the exported files (one transaction).  The segmentation
+    method is the one given (a run from the dashboard), else the one recorded for the dataset (recorded_method); it is
+    kept in run_info.json so loading the dataset again later knows it."""
     export_dir = Path(export_dir)
     info = json.loads((export_dir / 'info.json').read_text(encoding='utf-8'))
+    method = method or recorded_method(dataset_id, zarr_path or info.get('dataset'))
+    if method:
+        update_run_info(dataset_id, method=method)
     overlay = export_dir / info['overlay'] if info.get('overlay') else None
     con = connect()
     try:
         con.execute('BEGIN')
         for table in ('chromas_runs', 'chromas_areas', 'chromas_focus'):
             con.execute(f'DELETE FROM {table} WHERE dataset_id = ?', (dataset_id,))
+        areas_f, focus_f = tables.find(export_dir / 'areas.csv'), tables.find(export_dir / 'focus.csv')
+        if areas_f is None or focus_f is None:
+            raise FileNotFoundError(f'{export_dir} has no areas or focus table: import the dataset from its .zarr')
         con.execute(
-            'INSERT INTO chromas_areas SELECT ?, chunk, frame, orig_frame, t_s, chromatophore, area '
-            "FROM read_csv(?, header = true, columns = {'chunk': 'INTEGER', 'frame': 'INTEGER', 'orig_frame': 'INTEGER', "
-            "'t_s': 'DOUBLE', 'chromatophore': 'INTEGER', 'area': 'DOUBLE'})",
-            (dataset_id, str(export_dir / 'areas.csv')))
+            'INSERT INTO chromas_areas SELECT ?, CAST(chunk AS INTEGER), CAST(frame AS INTEGER), '
+            'CAST(orig_frame AS INTEGER), CAST(t_s AS DOUBLE), CAST(chromatophore AS INTEGER), CAST(area AS DOUBLE) '
+            'FROM read_parquet(?)', (dataset_id, str(areas_f)))
         con.execute(
-            'INSERT INTO chromas_focus SELECT ?, frame, t_s, in_focus, statistic '
-            "FROM read_csv(?, header = true, columns = {'frame': 'INTEGER', 't_s': 'DOUBLE', 'in_focus': 'BOOLEAN', "
-            "'statistic': 'DOUBLE'})", (dataset_id, str(export_dir / 'focus.csv')))
+            'INSERT INTO chromas_focus SELECT ?, CAST(frame AS INTEGER), CAST(t_s AS DOUBLE), CAST(in_focus AS BOOLEAN), '
+            'CAST(statistic AS DOUBLE) FROM read_parquet(?)', (dataset_id, str(focus_f)))
         con.execute('INSERT INTO chromas_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (
             dataset_id, str(video_path or info['attrs'].get('original_video', '')), str(zarr_path or info['dataset']),
             method or '', info['fps'], info['fps_source'], info['n_chunks'], info['n_chromatophores'], info['n_frames'],
@@ -1217,7 +1245,7 @@ def removal_plan(dataset_id, also_lookup=False, st=None):
 def remove_dataset(dataset_id, also_lookup=False, log=print):
     """Remove a dataset from the dashboard: its database rows, processed/chromas_export/<name>/ and
     processed/chromas_activation/<name>/ (and, if asked, its saved lookup table).  The CHROMAS result (.zarr) is
-    NOT touched, so Import from CHROMAS brings the dataset back.  Examples' datasets are refused."""
+    NOT touched, so Load into dashboard brings the dataset back.  Examples' datasets are refused."""
     if dataset_id in protected_names():
         raise ValueError(f'"{dataset_id}" belongs to examples/ and is not removed here')
     if not dataset_id or '/' in dataset_id or '\\' in dataset_id or dataset_id in ('.', '..'):
@@ -1249,18 +1277,216 @@ def remove_dataset(dataset_id, also_lookup=False, log=print):
                            ' (a file may be open: close the video or stop the dashboard page using it, then try again)')
 
 
-def trash_zarr(zarr_path, log=print):
-    """Move a CHROMAS result (.zarr folder) into a _deleted folder beside it (same drive, so instant and reversible:
-    move it back to restore it).  Returns the new path."""
-    zarr_path = Path(zarr_path)
-    if zarr_path.suffix != '.zarr' or not zarr_path.is_dir():
-        raise ValueError(f'not a CHROMAS result folder (.zarr): {zarr_path}')
-    dest_dir = zarr_path.parent / '_deleted'
-    dest_dir.mkdir(exist_ok=True)
-    dest = dest_dir / f'{zarr_path.stem}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.zarr'
-    shutil.move(str(zarr_path), str(dest))
-    log(f'{zarr_path.name} moved to {dest}')
+# ── Where each CHROMAS result is: on this PC, archived, in the trash ──────────────────────────────────────────────
+ARCHIVE_SETTING = PROCESSED_DIR / 'settings' / 'archive.json'   # {"archive_dir": "..."}
+TRASH = '_trash'                     # beside the results: <output or archive folder>/_trash/<name>__<date>_<time>.zarr
+_OLD_TRASH = '_deleted'              # the older Delete button's folder (<name>_<date>_<time>.zarr): also shown as trash
+_STAMPED = re.compile(r'^(?P<name>.+?)_{1,2}(?P<stamp>\d{8}_\d{6})$')
+WHERE_LABELS = {'here': 'on this PC', 'archived': 'archived', 'trash': 'in trash', None: 'missing'}
+
+
+def archive_dir():
+    """The saved archive folder for CHROMAS results ('' when none is set)."""
+    try:
+        return str(json.loads(ARCHIVE_SETTING.read_text(encoding='utf-8')).get('archive_dir') or '')
+    except Exception:
+        return ''
+
+
+def set_archive_dir(folder):
+    """Remember the archive folder (results there are found, imported and used by the extra steps)."""
+    ARCHIVE_SETTING.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ARCHIVE_SETTING.with_name(ARCHIVE_SETTING.name + '.tmp')
+    tmp.write_text(json.dumps({'archive_dir': str(folder or '').strip().strip('"'),
+                               'set_utc': datetime.now(timezone.utc).isoformat(timespec='seconds')}, indent=2),
+                   encoding='utf-8')
+    os.replace(tmp, ARCHIVE_SETTING)
+
+
+def _archive_path():
+    a = archive_dir()
+    return Path(a) if a else None
+
+
+def locate_results():
+    """{dataset name: {'where': 'here' | 'archived' | 'trash', 'path': .zarr folder, 'trash': [trashed copies]}} for
+    every CHROMAS result in the output folder, the archive folder and their trash folders.  A usable copy (here, then
+    archived) wins; trashed copies are listed so they can be restored."""
+    out = {}
+    try:
+        output = settings()['output_dir']
+    except Exception:
+        output = None
+    archive = _archive_path()
+    for where, folder in (('here', output), ('archived', archive)):
+        if folder is not None and Path(folder).is_dir():
+            for z in sorted(Path(folder).glob('*.zarr')):
+                out.setdefault(z.stem, {'where': where, 'path': z, 'trash': []})
+    for folder in (output, archive):
+        for tname in (TRASH, _OLD_TRASH):
+            t = Path(folder) / tname if folder is not None else None
+            if t is None or not t.is_dir():
+                continue
+            for z in sorted(t.glob('*.zarr')):
+                m = _STAMPED.match(z.stem)
+                name = m.group('name') if m else z.stem
+                entry = out.setdefault(name, {'where': 'trash', 'path': z, 'trash': []})
+                entry['trash'].append(z)
+    return out
+
+
+def _move_folder(src, dest, log=print):
+    """Move a .zarr folder to dest (a path that must not exist yet).  On the same drive an instant rename; to another
+    drive or a server it is copied, checked (same number of files and bytes) and only then removed, so an
+    interrupted copy never loses it.  Stop (request_stop) ends a copy and keeps the original."""
+    src, dest = Path(src), Path(dest)
+    if dest.exists():
+        raise ValueError(f'{dest} already exists: rename or remove it first')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    same_drive = os.path.splitdrive(str(src.resolve()))[0].lower() == os.path.splitdrive(str(dest.parent.resolve()))[0].lower()
+    if same_drive:
+        os.replace(src, dest)
+        return dest
+    files, size = _tree_size(src)
+    log(f'Copying {src.name} ({files:,} files, {_human(size)}) to {dest.parent} ...')
+    tmp = dest.with_name(dest.name + '.partial')
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    done = {'n': 0}
+
+    def _copy(a, b):
+        if _stop['flag']:
+            raise Stopped('stopped by you; the result is still where it was')
+        shutil.copy2(a, b)
+        done['n'] += 1
+        if done['n'] % 500 == 0:
+            log(f'  {done["n"]:,} of {files:,} files copied')
+    try:
+        shutil.copytree(src, tmp, copy_function=_copy)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    if _tree_size(tmp) != (files, size):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(f'copy check failed for {src.name}; nothing was removed')
+    os.replace(tmp, dest)
+    shutil.rmtree(src)
     return dest
+
+
+def archive_result(name, log=print):
+    """Move a dataset's CHROMAS result from the output folder to the archive folder.  Returns the new path."""
+    archive = _archive_path()
+    if archive is None:
+        raise ValueError('set the archive folder first (under the Datasets table)')
+    r = locate_results().get(name)
+    if not r or r['where'] != 'here':
+        raise ValueError(f'{name} has no CHROMAS result in the output folder')
+    if not archive.is_dir():
+        if archive.parent.is_dir():
+            archive.mkdir()
+        else:
+            raise ValueError(f'archive folder not found: {archive} (is the drive connected?)')
+    dest = _move_folder(r['path'], archive / r['path'].name, log)
+    log(f'{name}: archived to {dest}')
+    return dest
+
+
+def unarchive_result(name, log=print):
+    """Move a dataset's CHROMAS result back from the archive folder to the output folder."""
+    r = locate_results().get(name)
+    if not r or r['where'] != 'archived':
+        raise ValueError(f'{name} has no CHROMAS result in the archive folder')
+    dest = _move_folder(r['path'], settings()['output_dir'] / r['path'].name, log)
+    log(f'{name}: brought back to {dest}')
+    return dest
+
+
+def trash_result(name, log=print):
+    """Move a dataset's CHROMAS result (on this PC or archived) into the _trash folder beside it, under a dated name.
+    Instant (same folder), and Restore puts it back.  The dashboard copy is not touched."""
+    r = locate_results().get(name)
+    if not r or r['where'] not in ('here', 'archived'):
+        raise ValueError(f'{name} has no CHROMAS result to move to the trash')
+    z = r['path']
+    dest = z.parent / TRASH / f'{name}__{datetime.now().strftime("%Y%m%d_%H%M%S")}.zarr'
+    dest.parent.mkdir(exist_ok=True)
+    os.replace(z, dest)
+    log(f'{name}: moved to the trash ({dest})')
+    return dest
+
+
+def restore_result(name, path=None, log=print):
+    """Put a trashed CHROMAS result back where it was (output or archive folder), under its own name: `path`, or the
+    dataset's newest trashed copy.  Refused when a usable result of that name already exists."""
+    r = locate_results().get(name)
+    if not r or not r['trash']:
+        raise ValueError(f'{name} has nothing in the trash')
+    if r['where'] in ('here', 'archived'):
+        raise ValueError(f'{name} already has a CHROMAS result ({r["path"]}); move that one to the trash first')
+    z = Path(path) if path else sorted(r['trash'], key=lambda p: p.stat().st_mtime)[-1]
+    dest = z.parent.parent / f'{name}.zarr'
+    if dest.exists():
+        raise ValueError(f'{dest} already exists')
+    os.replace(z, dest)
+    log(f'{name}: restored to {dest}')
+    return dest
+
+
+def trash_contents():
+    """[(dataset name, trashed .zarr folder)] in every trash folder (output and archive)."""
+    return [(n, z) for n, r in sorted(locate_results().items()) for z in r['trash']]
+
+
+def empty_trash(paths=None, log=print):
+    """Delete trashed results for good: `paths`, or everything in the trash.  Returns (folders deleted, bytes freed)."""
+    n = freed = 0
+    keep = {str(p) for p in paths} if paths is not None else None
+    for name, z in trash_contents():
+        if keep is not None and str(z) not in keep:
+            continue
+        size = _tree_size(z)[1]
+        shutil.rmtree(z)
+        n += 1
+        freed += size
+        log(f'{name}: deleted for good ({z.name}, {_human(size)})')
+    return n, freed
+
+
+def restore_dataset(name, method=None, log=print):
+    """Restore CHROMAS result: bring an archived result back to the output folder, then load the dataset into the
+    dashboard if it is not loaded (from its saved files when they exist, else from the result).  Returns a short
+    description of what was done."""
+    done = []
+    r = locate_results().get(name)
+    if r and r['where'] == 'archived':
+        unarchive_result(name, log=log)
+        done.append('brought back from the archive')
+    loaded = any(row[0] == name for row in list_datasets()) and (EXPORT_DIR / name / 'info.json').exists()
+    if not loaded:
+        how = load_dataset(name, method=method, log=log)
+        done.append('loaded into the dashboard' + (' from its saved files' if how == 'files' else
+                                                    ' from its CHROMAS result'))
+    return ', '.join(done) or 'already on this PC and loaded'
+
+
+def load_dataset(name, method=None, log=print):
+    """Load into dashboard: from the dataset's exported files when they exist (seconds), else from its CHROMAS result
+    (on this PC or archived: export, then load).  Returns 'files' or 'result'."""
+    exp = EXPORT_DIR / name
+    r = locate_results().get(name)
+    usable = bool(r and r['where'] in ('here', 'archived'))
+    files = (exp / 'info.json').exists() and tables.exists(exp / 'areas.csv')
+    # an old export without positions is made again from the result when there is one (it adds them)
+    if files and (tables.exists(exp / 'centroids.csv') or not usable):
+        load_exports([name], method, log=log)
+        return 'files'
+    if usable:
+        import_dataset(r['path'], name, method=method, log=log)
+        return 'result'
+    if r and r['where'] == 'trash':
+        raise ValueError(f'{name}: its CHROMAS result is in the trash: restore it from the Trash list first')
+    raise ValueError(f'{name}: no exported files and no CHROMAS result found; run CHROMAS on its video again')
 
 
 def list_datasets():
