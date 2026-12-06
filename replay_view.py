@@ -14,6 +14,7 @@ in its registered frame, so on skin that moves a lot the dots and the video can 
 Frames are drawn with OpenCV and sent to the page as JPEG pictures, which keeps the replay quick.
 """
 import json
+import time
 import tomllib
 from pathlib import Path
 
@@ -31,6 +32,7 @@ SINGLE_COLOR = '#b0b0b0'
 VIEW_WIDTH = 560          # width of each picture on the page (pixels)
 RING_S = 0.4              # how long an onset ring stays visible (s)
 MAX_REL = 1.0             # relative area drawn with the darkest colour (1.0 = twice the resting area)
+SKIP_READ = 30                 # frames: a jump forward up to this far is read through, a longer one seeks
 SPEEDS = {'1/8 speed': 0.125, '1/4 speed': 0.25, '1/2 speed': 0.5, 'real time': 1.0}
 NUMBER_MODES = ['Off', 'Selected only', 'All']
 LINK_FRESH_S = 0.4        # a wave link is drawn bold for this long after it fires
@@ -253,7 +255,10 @@ class Replay:
         if self._cap is None:
             self._cap = cv2.VideoCapture(str(self.video))
             self._next = 0
-        if self._next != idx:
+        if self._next is not None and 0 < idx - self._next <= SKIP_READ:
+            for _ in range(idx - self._next):         # a short skip (real time on fast video): reading on is much
+                self._cap.grab()                      # quicker than seeking, which decodes from the last key frame
+        elif self._next != idx:
             self._cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ok, frame = self._cap.read()
         self._next = idx + 1 if ok else None
@@ -319,10 +324,16 @@ def replay_pane(dataset, cells_sel=None):
     def _show(event=None):
         r = state['rp']
         i = int(player.value)
+        t0 = time.perf_counter()
         map_pane.object = r.map_jpeg(i, numbers.value, _chosen(), show_links.value)
         jpg = r.video_jpeg(i, numbers.value, _chosen())
         if jpg and isinstance(video_pane, pn.pane.JPG):
             video_pane.object = jpg
+        # Drawing slower than the player asks for frames would queue requests on the server, and Pause would then wait
+        # behind them: while playing, slow the player down to what this computer draws.
+        spent = (time.perf_counter() - t0) * 1000
+        if player.direction and spent > 0.8 * player.interval:
+            player.interval = int(spent * 1.5)
 
     def _jump(event):
         r = state['rp']

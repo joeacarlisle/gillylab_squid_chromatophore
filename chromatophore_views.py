@@ -226,12 +226,22 @@ def _territory_labels(path, mtime, width):
     return small, W, H
 
 
-def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0, numbers=True):
+def _chosen_colour(cells, c, palette=None):
+    """Colour of a chosen chromatophore by its place in the chosen list: the tab's own curve colours when the tab
+    passes them (Advanced Analytics draws its curves in the lab's Igor-style order), else the Chromatophores-tab,
+    flower and replay colours."""
+    from replay_view import cell_colour
+    if palette:
+        cells = [int(x) for x in cells]
+        return palette[cells.index(int(c)) % len(palette)] if int(c) in cells else '#444444'
+    return cell_colour(cells, c)
+
+
+def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0, numbers=True, palette=None):
     """Layers that show the chosen chromatophores' areas on the map: each one's territory (the skin it can expand
     into) filled and outlined in the colour of its curve.  Hovering over a territory shows its areas at rest and at
     peak and how much it expands; the map itself shows only the chromatophore's number (when `numbers`, i.e. the map's
     own numbers are off), next to its dot."""
-    from replay_view import cell_colour
     cells = [int(c) for c in (cells or [])]
     p = export_dir(dataset) / 'territories.png'
     if not cells or not p.exists():
@@ -246,7 +256,7 @@ def _area_overlay(dataset, m, cells, width=900, unit=AREA_UNITS[0], ppm=0.0, num
         mask = small == c
         if not mask.any():
             continue
-        colour = cell_colour(cells, c)
+        colour = _chosen_colour(cells, c, palette)
         row = m[m['chromatophore'] == c]
         r = row.iloc[0] if len(row) else None
         rest, peak = (float(r['rest_px']), float(r['peak_px'])) if r is not None else (np.nan, np.nan)
@@ -332,9 +342,11 @@ def _map_frame(m):
 
 
 # ── Views ───────────────────────────────────────────────────────────────────────
-def map_view(dataset, cells_sel, units=None, ppm_in=None):
+def map_view(dataset, cells_sel, units=None, ppm_in=None, palette=None):
     """Map of the chromatophores; clicking or box-selecting adds to the chosen chromatophores (cells_sel), whose area
-    curves are drawn over each other in the graph below (or, in 'Shows only it' mode, replaces them)."""
+    curves are drawn over each other in the graph below (or, in 'Shows only it' mode, replaces them).  palette: the
+    colours of the tab's curves in the order of the chosen list, so a territory and its curve match (default: the
+    Chromatophores-tab colours)."""
     d = load(dataset)
     m = measures(d).reset_index()
     if not len(m):
@@ -395,11 +407,11 @@ def map_view(dataset, cells_sel, units=None, ppm_in=None):
             layers += cover['below']
             title = cover['title']
         if area:
-            layers += _area_overlay(dataset, m, cells, unit=unit, ppm=ppm, numbers=(nums == 'Off'))
+            layers += _area_overlay(dataset, m, cells, unit=unit, ppm=ppm, numbers=(nums == 'Off'), palette=palette)
         layers.append(pts)
         if cover:
             layers += cover['above']
-        layers += _number_layers(m, nums, cells)
+        layers += _number_layers(m, nums, cells, palette)
         ov = hv.Overlay(layers).opts(**_map_size(m, 640), xaxis=None, yaxis=None, active_tools=['tap'],
                                      hooks=[_grey_map], title=title, **_map_frame(m))
         return wide(ov)
@@ -467,10 +479,9 @@ def _coverage_layers(m, mm, sliced, bg=None):
     return {'below': below, 'above': above, 'title': title}
 
 
-def _number_layers(m, nums, cells):
+def _number_layers(m, nums, cells, palette=None):
     """Numbers on a map, as in the Activation replay: 'Selected only' rings and numbers the chromatophores chosen
     in the list (in the colours of their curves); 'All' also numbers the rest, small and dark."""
-    from replay_view import cell_colour
     if nums == 'Off':
         return []
     cells = [int(c) for c in (cells or [])]
@@ -485,7 +496,7 @@ def _number_layers(m, nums, cells):
                                                                  background_fill_alpha=0.6))
     sel = m[m['chromatophore'].isin(cells)].copy()
     if len(sel):
-        sel['colour'] = [cell_colour(cells, c) for c in sel['chromatophore']]
+        sel['colour'] = [_chosen_colour(cells, c, palette) for c in sel['chromatophore']]
         sel['text'] = '#' + sel['chromatophore'].astype(int).astype(str)
         sel['xl'] = sel['x_px'] + dx * 1.8
         out.append(hv.Points(sel, ['x_px', 'y_plot'], ['colour', 'chromatophore']).opts(

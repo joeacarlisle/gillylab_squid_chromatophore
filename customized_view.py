@@ -272,8 +272,11 @@ def customized_panel(dataset_sel):
         end = end_frames(r, act, neg) if (thr is not None and neg is not None) else {}
         if neg is not None:
             layers.append(hv.HLine(neg).opts(color='#555555', line_width=1.5, line_dash='dotted'))
-        for i, c in enumerate(r.columns):
-            colour = RATE_COLOURS[i % len(RATE_COLOURS)]
+        chosen = [int(x) for x in cells]
+        for c in r.columns:
+            # by its place in the chosen list (as the map's territory overlay), so a chosen chromatophore without data
+            # does not shift the colours of the ones after it
+            colour = RATE_COLOURS[chosen.index(int(c)) % len(RATE_COLOURS)] if int(c) in chosen else '#444444'
             d = pd.DataFrame({'x': xs, 'rate': r[c].to_numpy(), 'frame': r.index, 'chromatophore': int(c)})
             kd = hv.Dimension('x', label='time (s)' if in_s else 'frame')
             vd = [hv.Dimension('rate', label=ylabel), 'frame', 'chromatophore']
@@ -392,7 +395,7 @@ def customized_panel(dataset_sel):
             return pn.pane.Markdown('*The map needs chromatophore positions: load the dataset into the dashboard again in the '
                                     '**2 Datasets** tab.*')
         try:
-            return cv.map_view(ds, cells_sel, None, ppm.param.value)
+            return cv.map_view(ds, cells_sel, None, ppm.param.value, palette=RATE_COLOURS)   # territories in their curves' colours
         except Exception as exc:              # the report below still works without the map
             return pn.pane.Alert(f'The map could not be drawn: {exc}', alert_type='warning')
     map_card = sc.add_arrow(pn.Card(
