@@ -761,8 +761,10 @@ def analyse(dataset, cfg, out_dir=None, log=print):
     tables.write(tests_df, out / 'coupling_tests.csv', index=False, float_format='%.4g')
     tables.write(wv, out / 'waves.csv', index=False, float_format='%.4g')
     tables.write(lk, out / 'wave_links.csv', index=False, float_format='%.4g')
-    # the wide tables: one column per chromatophore
-    _wide_tables(data, table, cfg, out)
+    # the wide tables (one column per chromatophore) are no longer stored: they repeat areas and centroids and are
+    # made only for share zips (wide_tables).  Results analysed before keep theirs until analysed again:
+    for name in WIDE_TABLES:
+        tables.parquet_path(out / name).unlink(missing_ok=True)
     first_chunk = min(data['chunks']) if data['chunks'] else 0
     if len(table):
         t0 = table[table['chunk'] == first_chunk].set_index('chromatophore')
@@ -807,23 +809,43 @@ def _jsonable(v):
     return str(v)
 
 
-def _wide_tables(data, table, cfg, out):
-    """areas_wide.csv (frame x chromatophore, mm^2 if the scale is known) and centroids_wide.csv."""
+WIDE_TABLES = ('areas_wide.csv', 'centroids_wide.csv')
+
+
+def wide_tables(dataset):
+    """{'areas_wide.csv': ..., 'centroids_wide.csv': ...} of an analysed dataset, as DataFrames with plain columns,
+    made on request (share zips) instead of stored: the areas of its analysed chromatophores, one column per
+    chromatophore (C<number>, in mm² when the analysis had the scale), and their positions.  {} when not analysed."""
+    res = OUT_DIR / str(dataset)
+    table = tables.read(res / 'chromatophores.csv')
+    if not len(table):
+        return {}
+    try:
+        ppm = float(json.loads((res / 'summary.json').read_text(encoding='utf-8')).get('px_per_mm') or 0)
+    except (OSError, ValueError):
+        ppm = 0.0
+    return _wide_frames(load_export(resolve_export(dataset)), table, ppm)
+
+
+def _wide_frames(data, table, px_per_mm):
+    """areas_wide (frame x chromatophore, mm^2 if the scale is known) and centroids_wide, index as first column."""
     cols, cents = [], []
     for chunk, (wide, times, cent) in data['chunks'].items():
         used = table[(table['chunk'] == chunk) & table['used']]['chromatophore']
+        used = [c for c in used if c in wide.columns]
         w = wide[used].replace(0, np.nan)
-        if cfg['px_per_mm']:
-            w = w / cfg['px_per_mm'] ** 2
+        if px_per_mm:
+            w = w / px_per_mm ** 2
         w.columns = [f'C{chunk}_{c}' if len(data['chunks']) > 1 else f'C{c}' for c in w.columns]
         w.index = pd.Index(np.round(times, 4), name='t_s')
         cols.append(w)
         c = cent.loc[used].copy()
         c.index = w.columns
         cents.append(c)
-    if cols:
-        tables.write(pd.concat(cols, axis=1), out / 'areas_wide.csv', float_format='%.5g', index=True)
-        tables.write(pd.concat(cents).T.rename_axis('coordinate'), out / 'centroids_wide.csv', float_format='%.2f', index=True)
+    if not cols:
+        return {}
+    return {'areas_wide.csv': pd.concat(cols, axis=1).reset_index(),
+            'centroids_wide.csv': pd.concat(cents).T.rename_axis('coordinate').reset_index()}
 
 
 def summarise(dataset_id, data, cfg, table, events, tests, wv):

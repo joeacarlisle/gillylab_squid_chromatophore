@@ -16,6 +16,7 @@ Command line (run in this project's environment):
     python chromas_bridge.py import output/clip.zarr [--name clip]   # export + load an existing dataset
     python chromas_bridge.py load [name ...] [--method lookup]   # (re)load exported folders; no names = all of them
     python chromas_bridge.py list
+    python chromas_bridge.py compact                      # give back removed datasets' space (dashboard closed)
 
 Settings: [chromas] in config.defaults.toml (home folder of the CHROMAS project; environment variable
 GL_CHROMAS_HOME overrides it).
@@ -1242,6 +1243,63 @@ def removal_plan(dataset_id, also_lookup=False, st=None):
     return items
 
 
+COMPACT_FREE_SHARE = 0.2      # rewrite gl_chromas.duckdb when at least this share of it is free space
+
+
+def compact_db(min_free=COMPACT_FREE_SHARE, log=print):
+    """Give back the space of removed datasets: DuckDB keeps deleted rows' space inside its file (it never shrinks on
+    its own), so when at least `min_free` of the file is free, the database is copied table by table into a fresh file
+    (COPY FROM DATABASE), the row counts are checked, and the fresh file replaces the old one.  Every connection to
+    this database is opened per query and closed at once, so this runs between queries; if the file is in use at that
+    moment (Windows will not replace an open file), nothing changes and the next removal tries again.
+    Returns (MB before, MB after), or None when nothing was done."""
+    if not CHROMAS_DB_PATH.exists():
+        return None
+    con = connect()
+    try:
+        con.execute('CHECKPOINT')                     # write everything to the file before measuring it
+        total, free = con.execute('SELECT total_blocks, free_blocks FROM pragma_database_size()').fetchone()
+    finally:
+        con.close()
+    if not total or free / total < min_free:
+        return None
+    before = CHROMAS_DB_PATH.stat().st_size
+    tmp = CHROMAS_DB_PATH.with_name(CHROMAS_DB_PATH.stem + '.compact.duckdb')
+    for f in (tmp, tmp.with_name(tmp.name + '.wal')):
+        if f.exists():
+            f.unlink()
+
+    def quoted(path):
+        return "'" + str(path).replace("'", "''") + "'"
+    con = duckdb.connect()
+    try:
+        con.execute(f'ATTACH {quoted(CHROMAS_DB_PATH)} AS old (READ_ONLY)')
+        con.execute(f'ATTACH {quoted(tmp)} AS new')
+        con.execute('COPY FROM DATABASE old TO new')
+        for (table,) in con.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'old'").fetchall():
+            a = con.execute(f'SELECT count(*) FROM old.{table}').fetchone()[0]
+            b = con.execute(f'SELECT count(*) FROM new.{table}').fetchone()[0]
+            if a != b:
+                raise RuntimeError(f'{table}: {b} rows copied of {a}')
+        con.execute('DETACH new')
+        con.execute('DETACH old')
+    except Exception as exc:
+        log(f'NOTE: the database was not compacted ({exc}); it works as before.')
+        con.close()
+        tmp.unlink(missing_ok=True)
+        return None
+    con.close()
+    try:
+        os.replace(tmp, CHROMAS_DB_PATH)
+    except OSError as exc:
+        log(f'NOTE: the database was not compacted now ({exc}); the next removal tries again.')
+        tmp.unlink(missing_ok=True)
+        return None
+    after = CHROMAS_DB_PATH.stat().st_size
+    log(f'{CHROMAS_DB_PATH.name} compacted: {before / 1e6:.1f} MB -> {after / 1e6:.1f} MB')
+    return before / 1e6, after / 1e6
+
+
 def remove_dataset(dataset_id, also_lookup=False, log=print):
     """Remove a dataset from the dashboard: its database rows, processed/chromas_export/<name>/ and
     processed/chromas_activation/<name>/ (and, if asked, its saved lookup table).  The CHROMAS result (.zarr) is
@@ -1539,6 +1597,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('check', help='check the CHROMAS paths')
     sub.add_parser('list', help='datasets already in the database')
+    sub.add_parser('compact', help="give back the space of removed datasets in the database (close the dashboard first)")
     r = sub.add_parser('run', help='run CHROMAS on a video, then export and load the result')
     r.add_argument('video')
     r.add_argument('--name', help='dataset id (default: video file name)')
@@ -1565,6 +1624,10 @@ def main(argv=None):
     if a.cmd == 'list':
         for row in list_datasets():
             print(*row, sep='  ')
+        return 0
+    if a.cmd == 'compact':
+        done = compact_db(min_free=0.0)
+        print(f'{CHROMAS_DB_PATH.name}: ' + (f'{done[0]:.1f} MB -> {done[1]:.1f} MB' if done else 'nothing to compact'))
         return 0
     try:
         if a.cmd == 'load':

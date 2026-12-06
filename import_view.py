@@ -653,6 +653,7 @@ def datasets_panel(dataset_sel=None):
             def run():
                 for n in names:
                     cb.remove_dataset(n, also, log=_log)
+                cb.compact_db(log=_log)                # give back the removed rows' space in gl_chromas.duckdb
                 dataset_state.bump()
                 return (f'removed {", ".join(names)} from the dashboard (CHROMAS results and settings kept; '
                         f'Restore CHROMAS result brings them back).')

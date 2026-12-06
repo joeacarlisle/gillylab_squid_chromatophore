@@ -93,22 +93,85 @@ def _video_of_dataset(dataset):
     return Path(str(path).replace('\\', '/')).name if path else None
 
 
+_VIDEO_TEXT = re.compile(r'(?P<codec>[^,]+), (?P<width>\d+) x (?P<height>\d+), (?P<rate>[\d./]+) frames/s \((?P<fps>[\d.]+)\), '
+                         r'(?P<frames>\d+) frames, (?P<seconds>[\d.]+) s, (?P<mb>[\d.]+) MB')
+
+
+def _video_fields(text):
+    """video_prep.describe() text back to its fields ({} when it does not match)."""
+    m = _VIDEO_TEXT.match(text.strip())
+    if not m:
+        return {}
+    d = m.groupdict()
+    return {'codec': d['codec'].strip(), 'width': int(d['width']), 'height': int(d['height']), 'rate': d['rate'],
+            'fps': float(d['fps']), 'frames': int(d['frames']), 'seconds': float(d['seconds']), 'mb': float(d['mb'])}
+
+
+def parse_text_record(text):
+    """An older video preparation record (the .txt written before the records became JSON) as the JSON record's
+    fields, so old records and records in packages from another computer still link a copy to its original."""
+    rec = {'version': SCHEMA_VERSION, 'made': None, 'original': {}, 'copy': {}, 'crop': None, 'trim': None,
+           'crf': None, 'reversed': False, 'command': None, 'checks': [], 'checks_passed': None, 'notes': []}
+    checks = False
+    for line in text.splitlines():
+        key, _, val = line.partition(':')
+        val = val.strip()
+        if checks and line.startswith('  '):
+            m = re.match(r'\s*(pass|fail|info): (.*?) - (.*)$', line)
+            if m:
+                rec['checks'].append({'name': m.group(2), 'result': m.group(1), 'text': m.group(3)})
+            continue
+        checks = False
+        if line.startswith('Video preparation record'):
+            rec['made'] = line.split(' - ', 1)[-1].strip()
+        elif key in ('Original', 'Copy'):
+            part = rec['original' if key == 'Original' else 'copy']
+            if re.search(r'\.(avi|mp4|mov|mkv|m4v)$', val, re.I) and 'path' not in part:
+                part['path'] = val
+            else:
+                part['video'] = _video_fields(val)
+        elif key.startswith('SHA-256'):
+            rec['original']['sha256'] = val
+        elif key.startswith('Crop'):
+            nums = [int(v) for v in val.split()] if val != 'none' else []
+            rec['crop'] = nums if len(nums) == 4 else None
+        elif key == 'Trim':
+            m = re.match(r'start ([\d.]+) s, length ([\d.]+) s', val)
+            rec['trim'] = {'start_s': float(m.group(1)), 'length_s': float(m.group(2))} if m else None
+        elif key == 'CRF':
+            rec['crf'] = int(val) if val.isdigit() else val
+        elif key == 'Reversed':
+            rec['reversed'] = val.startswith('yes')
+        elif key == 'Command':
+            rec['command'] = val
+        elif key == 'Checks':
+            rec['checks_passed'], checks = val == 'all passed', True
+        elif line.strip():
+            rec['notes'].append(line.strip())
+    return rec
+
+
+def prep_record(video_name):
+    """The Video-tab record of a copy (processed/video_prep/<copy>.json; an older <copy>.txt is read too), or None."""
+    if not video_name:
+        return None
+    stem = Path(str(video_name).replace('\\', '/')).stem
+    js, txt = VIDEO_PREP_DIR / (stem + '.json'), VIDEO_PREP_DIR / (stem + '.txt')
+    if js.exists():
+        return _read(js)
+    if txt.exists():
+        return parse_text_record(txt.read_text(encoding='utf-8', errors='replace'))
+    return None
+
+
 def _original_of_copy(video_name):
     """(original file name, crop text) for a copy made in the Video tab, from its record; (None, None) if none."""
-    if not video_name:
+    rec = prep_record(video_name)
+    path = ((rec or {}).get('original') or {}).get('path')
+    if not path:
         return None, None
-    rec = VIDEO_PREP_DIR / (Path(video_name).stem + '.txt')
-    if not rec.exists():
-        return None, None
-    original = crop = None
-    for line in rec.read_text(encoding='utf-8', errors='replace').splitlines():
-        if line.startswith('Original:') and original is None:
-            text = line.split(':', 1)[1].strip()
-            if re.search(r'\.(avi|mp4|mov|mkv|m4v)$', text, re.I):     # the path line, not the description line
-                original = Path(text.replace('\\', '/')).name
-        elif line.startswith('Crop'):
-            crop = line.split(':', 1)[1].strip()
-    return original, crop
+    crop = rec.get('crop')
+    return Path(str(path).replace('\\', '/')).name, ' '.join(map(str, crop)) if crop else 'none'
 
 
 def recording_of(dataset):

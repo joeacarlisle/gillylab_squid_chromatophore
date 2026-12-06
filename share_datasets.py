@@ -358,7 +358,10 @@ def _members(name):
     exp, act = cb.EXPORT_DIR / name, ca.OUT_DIR / name
     # the dashboard keeps its tables as Parquet; the package gets them as CSV (converted while the zip is written)
     out = [(f'export/{n}', p) for n, p in tables.list_tables(exp).items()]
-    out += [(f'activation/{n}', p) for n, p in tables.list_tables(act, recursive=False).items()]
+    stored = {n: p for n, p in tables.list_tables(act, recursive=False).items() if n not in ca.WIDE_TABLES}
+    out += [(f'activation/{n}', p) for n, p in stored.items()]
+    if stored:                       # made from the areas while the zip is written (not stored; see chromas_activation)
+        out += [(f'activation/{n}', None) for n in ca.WIDE_TABLES]
     out += [(f'pictures/{n}', exp / n) for n in PICTURES if (exp / n).exists()]
     out += [(f'pictures/activation_{n}', act / n) for n in ACTIVATION_PICTURES if (act / n).exists()]
     return out
@@ -423,9 +426,22 @@ def _write_dataset(zf, name, prefix, db):
     except Exception as exc:                 # a picture problem must not stop the share; the plain picture goes in
         numbered = {}
         print(f'pictures not numbered for {name}: {exc}')
+    wide, skipped = None, set()
     for arc, f in members:
         if arc in numbered:
             zf.writestr(prefix + arc, numbered[arc])
+        elif f is None and arc.endswith('.csv'):        # a wide table, made now
+            if wide is None:
+                try:
+                    wide = ca.wide_tables(name)
+                except Exception as exc:
+                    wide = {}
+                    print(f'wide tables not made for {name}: {exc}')
+            df = wide.get(arc.split('/', 1)[1])
+            if df is not None:
+                zf.writestr(prefix + arc, tables.frame_csv_text(df))
+            else:
+                skipped.add(arc)
         elif arc.endswith('.csv'):
             zf.writestr(prefix + arc, tables.csv_text(f))
         else:
@@ -437,7 +453,7 @@ def _write_dataset(zf, name, prefix, db):
     zf.writestr(prefix + 'dataset_info.csv', _csv_text(info_rows, ['setting', 'value']))
     zf.writestr(prefix + 'settings.csv', _csv_text(settings_rows(name),
                                                    ['tab', 'setting', 'value', 'meaning', 'saved_utc']))
-    rel = [a for a, _ in members]
+    rel = [a for a, _ in members if a not in skipped]
     return info_rows, rel
 
 

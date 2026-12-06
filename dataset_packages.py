@@ -8,7 +8,8 @@ the dashboard's own files, so the dataset arrives ready in every tab:
     dashboard/chromas_activation/<name>/  the Activation results, when the dataset was analysed
     dashboard/settings/<name>/            each tab's saved settings for the dataset
     dashboard/recordings/<video>.json     pixels per mm and run settings of its original video
-    dashboard/video_prep/<copy>.txt       the record of the Video-tab copy CHROMAS ran on (links it to its original)
+    dashboard/video_prep/<copy>.json      the record of the Video-tab copy CHROMAS ran on (links it to its original;
+                                          .txt in packages made before the records became JSON)
     chromas_result/<name>.zarr/           the CHROMAS result, only when "include the CHROMAS result" is ticked
                                           (needed only for the extra steps: slice, grouping, motor units, QC videos)
 
@@ -81,9 +82,11 @@ def make_package(name, include_result=False, log=print):
                 f = ps._recording_file(recording)
                 zf.write(f, f'dashboard/recordings/{f.name}')
             if rec.get('analysed'):
-                vp = ps.VIDEO_PREP_DIR / (Path(rec['analysed']).stem + '.txt')
-                if vp.exists():
-                    zf.write(vp, f'dashboard/video_prep/{vp.name}')
+                for ext in ('.json', '.txt'):            # the record (JSON; .txt before the records became JSON)
+                    vp = ps.VIDEO_PREP_DIR / (Path(rec['analysed']).stem + ext)
+                    if vp.exists():
+                        zf.write(vp, f'dashboard/video_prep/{vp.name}')
+                        break
             if zarr:
                 _add_tree(zf, zarr, f'chromas_result/{name}.zarr', stored=True)
             zf.writestr('package.json', json.dumps(manifest, indent=2))

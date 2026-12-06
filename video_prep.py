@@ -6,7 +6,7 @@
     first_frame(path)      the first frame as a PNG (bytes), optionally with the crop drawn on it
 
 Every command is passed to ``log`` as a line starting "> ", the same as the CHROMAS steps.  A record of what was done
-(commands, SHA-256 of the original, before and after) is written to processed/video_prep/<name>.txt.
+(commands, SHA-256 of the original, before and after) is written to processed/video_prep/<name>.json.
 """
 import hashlib
 import json
@@ -218,19 +218,30 @@ def make_copy(src, out_name=None, crop=None, crf=16, start=0.0, seconds=0.0, out
     for name, res, text in checks:
         log(f'{res.upper():5s} {name}: {text}')
 
-    RECORD_DIR.mkdir(parents=True, exist_ok=True)
-    rec = RECORD_DIR / (out.stem + '.txt')
-    rec.write_text('\n'.join([
-        f'Video preparation record - {datetime.now():%Y-%m-%d %H:%M}',
-        f'Original:   {src}', f'SHA-256 of the original: {sha256(src)}', f'Original:   {describe(before)}',
-        f'Copy:       {out}', f'Copy:       {describe(after)}',
-        f'Crop (x y width height): {" ".join(map(str, crop)) if crop else "none"}',
-        f'Trim: start {start:g} s, length {seconds:g} s (0 = to the end)' if trimmed else 'Trim: none',
-        f'CRF: {crf}', 'Reversed: yes (plays backwards; for clicking colours only)' if reverse else 'Reversed: no', 'Command: ' + ' '.join(f'"{c}"' if ' ' in str(c) else str(c) for c in cmd[:-1] + [out]),
-        'Checks: ' + ('all passed' if ok else 'A CHECK FAILED'),
-        *(f'  {res}: {name} - {text}' for name, res, text in checks), ''
-    ]), encoding='utf-8')
+    rec = write_record(out.stem, {
+        'made': f'{datetime.now():%Y-%m-%d %H:%M}',
+        'original': {'path': str(src), 'sha256': sha256(src), 'video': before},
+        'copy': {'path': str(out), 'video': after},
+        'crop': list(crop) if crop else None,
+        'trim': {'start_s': start, 'length_s': seconds, 'note': 'length 0 = to the end'} if trimmed else None,
+        'crf': crf, 'reversed': bool(reverse),
+        'command': ' '.join(f'"{c}"' if ' ' in str(c) else str(c) for c in cmd[:-1] + [out]),
+        'checks': [{'name': name, 'result': res, 'text': text} for name, res, text in checks],
+        'checks_passed': ok,
+        'notes': ['Reversed: plays backwards; for clicking colours only'] if reverse else []})
     return {'out': out, 'before': before, 'after': after, 'checks': checks, 'record': rec, 'ok': ok}
+
+
+def write_record(stem, data):
+    """Write processed/video_prep/<stem>.json (the copy's record: what the dashboard reads to link a copy to its
+    original, its crop and its checks).  An older <stem>.txt record of the same copy is removed, as it is replaced."""
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+    rec = RECORD_DIR / (stem + '.json')
+    tmp = rec.with_name(rec.name + '.tmp')
+    tmp.write_text(json.dumps({'version': 1, **data}, indent=2, default=str), encoding='utf-8')
+    tmp.replace(rec)
+    (RECORD_DIR / (stem + '.txt')).unlink(missing_ok=True)
+    return rec
 
 
 def read_frame(path, at=0.0):

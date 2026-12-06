@@ -84,6 +84,11 @@ def list_tables(folder, recursive=True):
 def csv_text(path, bom=True):
     """A table as CSV text (for shared zips and snapshots): Excel-friendly (UTF-8 with BOM), numbers with
     FLOAT_FORMAT."""
+    return frame_csv_text(read(path), bom)
+
+
+def frame_csv_text(df, bom=True):
+    """A DataFrame as CSV text, as csv_text writes a stored table (for tables made only for a share zip)."""
     buf = io.StringIO()
-    read(path).to_csv(buf, index=False, float_format=FLOAT_FORMAT, lineterminator='\n')
+    df.to_csv(buf, index=False, float_format=FLOAT_FORMAT, lineterminator='\n')
     return ('﻿' if bom else '') + buf.getvalue()

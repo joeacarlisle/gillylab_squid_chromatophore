@@ -83,16 +83,22 @@ def _activity_order(res, ev):
 
 def _movement_order(res, ev):
     """Every analysed chromatophore whose size changes, largest movement first: the 95th percentile of its area minus
-    its resting size (10th percentile), from areas_wide.csv of the results (the largest over chunks).  So a
-    chromatophore that swells a lot is offered whether or not an event was detected for it, and specks that barely
-    change come last.  Falls back to the chromatophores with events when the table is missing."""
-    wide = _read_csv(Path(res) / 'areas_wide.csv')
-    if not len(wide) or len(wide.columns) < 2:
+    its resting size (10th percentile), from the dataset's areas (the largest over chunks).  So a chromatophore that
+    swells a lot is offered whether or not an event was detected for it, and specks that barely change come last.
+    Falls back to the chromatophores with events when the areas cannot be read."""
+    table = _read_csv(Path(res) / 'chromatophores.csv')
+    try:
+        data = ca.load_export(ca.resolve_export(Path(res).name))
+    except (OSError, ValueError):
         return _activity_order(res, ev)
-    wide = wide.drop(columns=[wide.columns[0]])                 # t_s
-    move = (wide.quantile(0.95) - wide.quantile(0.10)).dropna()
-    ids = [int(str(k).rsplit('_', 1)[-1].lstrip('C')) for k in move.index]   # C101, or C0_101 with several chunks
-    move = pd.Series(move.to_numpy(), index=ids).groupby(level=0).max()
+    if not len(table) or not data['chunks']:
+        return _activity_order(res, ev)
+    moves = []
+    for chunk, (wide, _times, _cent) in data['chunks'].items():
+        used = [c for c in table[(table['chunk'] == chunk) & table['used']]['chromatophore'] if c in wide.columns]
+        w = wide[used].replace(0, np.nan)
+        moves.append(w.quantile(0.95) - w.quantile(0.10))
+    move = pd.concat(moves).dropna().groupby(level=0).max()      # grouped by number, so equal movement keeps number order
     move = move[move > 0].sort_values(ascending=False, kind='stable')
     return [int(c) for c in move.index]
 
