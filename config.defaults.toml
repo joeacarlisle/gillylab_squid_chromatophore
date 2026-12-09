@@ -60,6 +60,9 @@ n_workers = 2                      # Dask workers for chromas run; each gets (me
 min_registration_points = 1        # chromas run --min-num-points-to-detect: round spots (10-1000 px, away from the edges)
                                    # registration needs to line the frames up. CHROMAS's default is 40; fewer points give a
                                    # rougher alignment, so check the territories on moving videos
+pale_min_warmth = -2               # Add pale edges (colour picker): a missed pixel beside counted pigment is pale pigment
+                                   # when its Lab b* (yellow +, blue -; OpenCV 0-255 scale minus 128) is above this. The
+                                   # blue-white background stays below about -6; lower values add more of the faint halo
 # The area step (territories), used by Run CHROMAS and by "Measure areas again"; values saved for a video win.
 min_territory_area = 200           # chromas area -cma (px): smaller territories are dropped (CHROMAS's default 200)
 border = 0                         # chromas area -rb (px): territories this close to the frame edge are dropped;

@@ -17,6 +17,7 @@ Command line (run in this project's environment):
     python chromas_bridge.py load [name ...] [--method lookup]   # (re)load exported folders; no names = all of them
     python chromas_bridge.py list
     python chromas_bridge.py compact                      # give back removed datasets' space (dashboard closed)
+    python chromas_bridge.py pale-table <dataset>         # its colour table plus the pale yellow/orange edges it missed
 
 Settings: [chromas] in config.defaults.toml (home folder of the CHROMAS project; environment variable
 GL_CHROMAS_HOME overrides it).
@@ -134,6 +135,7 @@ def settings():
             'method': cfg.get('method', 'lookup'), 'focus_threshold': float(cfg.get('focus_threshold', 0.01)),
             'min_chunk_frames': int(cfg.get('min_chunk_frames', 100)),
             'n_workers': int(cfg.get('n_workers', 2)),
+            'pale_min_warmth': float(cfg.get('pale_min_warmth', -2)),     # Add pale edges (lookup_picker.pale_edge_bins)
             'min_registration_points': int(cfg.get('min_registration_points', 40)),
             # the area step (project defaults; a video's saved values win): see config.defaults.toml
             'area': {'min_territory_area': int(cfg.get('min_territory_area', 200)), 'border': int(cfg.get('border', 0)),
@@ -1300,6 +1302,32 @@ def compact_db(min_free=COMPACT_FREE_SHARE, log=print):
     return before / 1e6, after / 1e6
 
 
+def pale_table_for_dataset(dataset_id, log=print):
+    """Make <CHROMAS output>/<dataset>_pale.lookup_table.npz: the colour table a lookup dataset was made with, plus the
+    pale edge colours of yellow and orange chromatophores that it missed (lookup_picker.pale_edge_bins).  The dataset
+    itself is not changed; run CHROMAS with the new table under a new name to measure the video again.
+    Returns (table path, report, video path)."""
+    import lookup_picker as lp                                  # here, not at the top: it imports chromas_bridge
+    import numpy as np
+    folder = EXPORT_DIR / dataset_id
+    src = folder / 'lookup_table.npz'
+    if not src.is_file():
+        raise FileNotFoundError(f'{dataset_id} has no colour table (processed/chromas_export/{dataset_id}/lookup_table.npz): '
+                                'only lookup datasets have one')
+    info = json.loads((folder / 'info.json').read_text(encoding='utf-8'))
+    name = (info.get('attrs') or {}).get('original_video') or str(info.get('fps_source', '')).replace('video ', '', 1)
+    video = find_video(Path(str(name).replace('\\', '/')).name)
+    with np.load(src, allow_pickle=False) as d:
+        table = d['weights']
+    log(f'Looking through {video.name} for pale chromatophore edges that the table of {dataset_id} misses...')
+    bins, rep = lp.pale_edge_bins(video, table)
+    out = settings()['output_dir'] / f'{dataset_id}_pale.lookup_table.npz'
+    lp.save_table(out, lp.with_pale_edges(table, bins))
+    log(f'{rep["colours_added"]} colours added ({rep["frames"]} frames checked): {rep["edge_px_gained"]:,} pale-edge pixels now '
+        f'counted, {rep["background_share_pct"]:g}% of the clear background covered by the added colours. Saved {out}')
+    return out, rep, video
+
+
 def remove_dataset(dataset_id, also_lookup=False, log=print):
     """Remove a dataset from the dashboard: its database rows, processed/chromas_export/<name>/ and
     processed/chromas_activation/<name>/ (and, if asked, its saved lookup table).  The CHROMAS result (.zarr) is
@@ -1598,6 +1626,8 @@ def main(argv=None):
     sub.add_parser('check', help='check the CHROMAS paths')
     sub.add_parser('list', help='datasets already in the database')
     sub.add_parser('compact', help="give back the space of removed datasets in the database (close the dashboard first)")
+    pt = sub.add_parser('pale-table', help="a dataset's colour table plus the pale yellow/orange chromatophore edges it missed")
+    pt.add_argument('dataset')
     r = sub.add_parser('run', help='run CHROMAS on a video, then export and load the result')
     r.add_argument('video')
     r.add_argument('--name', help='dataset id (default: video file name)')
@@ -1624,6 +1654,29 @@ def main(argv=None):
     if a.cmd == 'list':
         for row in list_datasets():
             print(*row, sep='  ')
+        return 0
+    if a.cmd == 'pale-table':
+        import params_store as ps
+        try:
+            out, rep, video = pale_table_for_dataset(a.dataset)
+        except (RuntimeError, FileNotFoundError, ValueError) as exc:
+            print(f'ERROR: {exc}', file=sys.stderr)
+            return 1
+        if not rep['colours_added']:
+            print('Nothing was missing: the table already counts the pale edges (or the video has none). No new run needed.')
+            return 0
+        saved, _ = ps.run_settings(video.name)
+        st = settings()
+        cmd = (f'python chromas_bridge.py run "{video}" --name {a.dataset}_pale --method lookup --weights "{out}" '
+               f'--focus-threshold {saved.get("focus_threshold", st["focus_threshold"])} '
+               f'--min-chunk-frames {saved.get("min_chunk_frames", st["min_chunk_frames"])}')
+        print('\nTo measure the video again with it (a new dataset; the old one stays):\n    ' + cmd)
+        differ = {k: (saved[k], st['area'][k]) for k in ('mask_widening', 'border', 'min_territory_area')
+                  if k in saved and saved[k] != st['area'][k]}
+        if differ:
+            print('NOTE: this command uses the project area settings, not the ones saved for this video '
+                  + ', '.join(f'{k} {v[0]} (project {v[1]})' for k, v in differ.items())
+                  + '. To use the saved ones, run it from the Run CHROMAS card with this table instead.')
         return 0
     if a.cmd == 'compact':
         done = compact_db(min_free=0.0)

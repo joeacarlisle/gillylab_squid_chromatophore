@@ -201,7 +201,14 @@ CHROMAS lives in its own project, `gillylab_chromas` (Python 3.12, its own `.ven
 
 The CHROMAS results have their own database file because the dashboard holds `gl_chromatophore.duckdb` (Signal) open read-only, and DuckDB does not allow another process to write to a file that is open. The location of the CHROMAS project is `[chromas] home` in `config.defaults.toml` (default `../gillylab_chromas`, next to this folder; the environment variable `GL_CHROMAS_HOME` overrides it).
 
-### Datasets: remove, archive, restore
+### Yellow chromatophores: counting their pale edges
+
+An expanded yellow or orange chromatophore spreads as thin, pale pigment. A colour table made from clicks on its deeper-coloured centre (CHROMAS's own click window narrows the clicked colours, so this happens easily) does not count that pale edge: the measured area stops growing too early and drops too soon when it relaxes, while timing (activation) is still right. On FASTEC 000034, #57 and #110 were measured about 30-40% too small at full expansion.
+
+* **New run:** in the colour picker (Run CHROMAS card), tick **Add pale edges (yellow, orange chromatophores)**, beside the pictures, while you choose the colours (untick it to take them out; the text under it explains the calculation). It looks through the whole video and adds only warm colours (Lab b* above `pale_min_warmth` in `config.defaults.toml`, default -2) that lie beside counted pigment and (almost) never occur in clear background. The preview shows the pixels they add in cyan. **Use these colours and run CHROMAS** runs with exactly the colours the preview shows, so pale edges are included only while the box is ticked. Warmth is used rather than hue because the pale edge, where it fades into the blue-white background, has too little saturation for its hue to mean anything: on FASTEC 000026 the old hue test (5-30, saturation 45 or more) added almost nothing, while b* above -2 grew the yellows' largest areas by a median 33%.
+* **Existing dataset:** `python chromas_bridge.py pale-table <dataset>` writes `<dataset>_pale.lookup_table.npz` in the CHROMAS output folder (the dataset's table plus the missed colours, with how many pixels they add and how much background they touch) and prints the command that measures the video again under a new name. The old dataset stays.
+
+## Datasets: remove, archive, restore
 
 The table in card 2 lists every dataset in the dashboard (tick **Also show datasets not in the dashboard** to list removed ones and results not loaded yet, for restoring). Its **CHROMAS result (.zarr)** column shows where the dataset's CHROMAS result is: the CHROMAS output folder, the archive folder (set under the table), or empty when there is none. The tabs work from the dashboard's own tables (`processed/chromas_export/<name>/`, Parquet, plus the database), with or without the CHROMAS result; the extra steps (cards 4 to 6) need it. Three buttons under the table act on the ticked datasets:
 

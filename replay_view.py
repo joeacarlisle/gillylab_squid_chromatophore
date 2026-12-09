@@ -14,8 +14,9 @@ in its registered frame, so on skin that moves a lot the dots and the video can 
 Frames are drawn with OpenCV and sent to the page as JPEG pictures, which keeps the replay quick.
 """
 import json
-import time
+import threading
 import tomllib
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -32,6 +33,7 @@ SINGLE_COLOR = '#b0b0b0'
 VIEW_WIDTH = 560          # width of each picture on the page (pixels)
 RING_S = 0.4              # how long an onset ring stays visible (s)
 MAX_REL = 1.0             # relative area drawn with the darkest colour (1.0 = twice the resting area)
+CACHE_FRAMES = 2000             # video frames kept (as small JPEGs) for the replay
 SKIP_READ = 30                 # frames: a jump forward up to this far is read through, a longer one seeks
 SPEEDS = {'1/8 speed': 0.125, '1/4 speed': 0.25, '1/2 speed': 0.5, 'real time': 1.0}
 NUMBER_MODES = ['Off', 'Selected only', 'All']
@@ -158,6 +160,33 @@ class Replay:
 
         self.video = find_video(dataset, data['info'])
         self._cap, self._next, self._cache = None, None, {}
+        self._prefetch_started = False
+
+    def prefetch(self):
+        """Decode the whole video once, in the background, into the frame cache: frames are then shown at once, however
+        slow the file is to decode (a 1920 x 1080 MJPEG .avi takes about 50 ms a frame).  Reads with its own capture, in
+        order, and stops at the cache limit."""
+        if self.video is None or self._prefetch_started:
+            return
+        self._prefetch_started = True
+
+        def run():
+            try:
+                cap = cv2.VideoCapture(str(self.video))
+                x, y, w, h = self.box
+                idx = 0
+                while len(self._cache) < CACHE_FRAMES:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    if idx not in self._cache:
+                        crop = cv2.resize(frame[y:y + h, x:x + w], self.size, interpolation=cv2.INTER_AREA)
+                        self._cache[idx] = cv2.imencode('.jpg', crop, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+                    idx += 1
+                cap.release()
+            except Exception:
+                pass                                   # the replay still reads frames itself when shown
+        threading.Thread(target=run, daemon=True).start()
 
     def frame_of(self, t):
         return int(np.clip(np.searchsorted(self.times, t), 0, self.n - 1))
@@ -267,7 +296,7 @@ class Replay:
         x, y, w, h = self.box
         crop = cv2.resize(frame[y:y + h, x:x + w], self.size, interpolation=cv2.INTER_AREA)
         jpg = cv2.imencode('.jpg', crop, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
-        if len(self._cache) < 2000:
+        if len(self._cache) < CACHE_FRAMES:
             self._cache[idx] = jpg
         return jpg
 
@@ -301,6 +330,7 @@ def replay_pane(dataset, cells_sel=None):
                                   visible=len(rp.chunks) > 1)
     map_pane = pn.pane.JPG(rp.map_jpeg(0), width=VIEW_WIDTH)
     first = rp.video_jpeg(0)
+    rp.prefetch()                                       # decode the rest of the video in the background
     video_pane = pn.pane.JPG(first, width=VIEW_WIDTH) if first else pn.pane.Markdown(
         '*No video found for this dataset* (looked in `examples/<dataset>/` and the CHROMAS data folder).',
         width=VIEW_WIDTH)
@@ -321,19 +351,52 @@ def replay_pane(dataset, cells_sel=None):
     def _chosen():
         return list(cells_sel.value) if cells_sel is not None else []
 
+    # Drawing happens in a background thread, one frame at a time, always the NEWEST frame asked for: frames the player
+    # moved past while one was being drawn are skipped.  Drawing on the server's own thread queued every request behind
+    # the slow ones, so the picture ran on long after Pause (and Pause itself waited in that queue).
+    doc = pn.state.curdoc
+    draw = {'want': None, 'running': False}
+    draw_lock = threading.Lock()
+
+    def _pictures():
+        r, i = state['rp'], int(player.value)
+        return r.map_jpeg(i, numbers.value, _chosen(), show_links.value), r.video_jpeg(i, numbers.value, _chosen())
+
+    def _put(pictures, done=None):
+        try:
+            m, v = pictures
+            map_pane.object = m
+            if v and isinstance(video_pane, pn.pane.JPG):
+                video_pane.object = v
+        finally:
+            if done is not None:
+                done.set()
+
+    def _draw_loop():
+        while True:
+            with draw_lock:
+                want, draw['want'] = draw['want'], None
+                if want is None:
+                    draw['running'] = False
+                    return
+            try:
+                pictures = _pictures()
+            except Exception:
+                continue
+            shown = threading.Event()
+            doc.add_next_tick_callback(partial(_put, pictures, shown))
+            shown.wait(timeout=2.0)                     # one frame on its way to the browser at a time
+
     def _show(event=None):
-        r = state['rp']
-        i = int(player.value)
-        t0 = time.perf_counter()
-        map_pane.object = r.map_jpeg(i, numbers.value, _chosen(), show_links.value)
-        jpg = r.video_jpeg(i, numbers.value, _chosen())
-        if jpg and isinstance(video_pane, pn.pane.JPG):
-            video_pane.object = jpg
-        # Drawing slower than the player asks for frames would queue requests on the server, and Pause would then wait
-        # behind them: while playing, slow the player down to what this computer draws.
-        spent = (time.perf_counter() - t0) * 1000
-        if player.direction and spent > 0.8 * player.interval:
-            player.interval = int(spent * 1.5)
+        if doc is None:                                 # no server session (tests): draw here
+            _put(_pictures())
+            return
+        with draw_lock:
+            draw['want'] = int(player.value)
+            if draw['running']:
+                return
+            draw['running'] = True
+        threading.Thread(target=_draw_loop, daemon=True).start()
 
     def _jump(event):
         r = state['rp']
@@ -341,6 +404,7 @@ def replay_pane(dataset, cells_sel=None):
 
     def _chunk(event):
         state['rp'] = Replay(dataset, event.new)
+        state['rp'].prefetch()
         player.end = state['rp'].n - 1
         player.value = 0
         _jump_options()

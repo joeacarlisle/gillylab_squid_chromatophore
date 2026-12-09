@@ -14,8 +14,12 @@ Here every Background click is class 0 and every Chromatophore click is class 1,
 shades as needed.  Each pixel colour takes the class of the nearest clicked colour (nearest in Lab; CHROMAS first moves
 the clicked colours with k-means, so the result can differ a little at the edges).  suggest_clicks() proposes a first
 set of clicks from the frame's own colours, so the picker starts from a default and the person only corrects it.
+pale_edge_bins() / with_pale_edges() add the pale edge of yellow and orange chromatophores, which a table made from
+clicks on their deeper-coloured centres misses (the measured area then stops growing while the chromatophore keeps
+spreading, as thin pale pigment).
 """
 import threading
+from pathlib import Path
 from functools import partial
 
 import cv2
@@ -26,12 +30,16 @@ import panel as pn
 import param
 
 import chromas_bridge as cb
+import plot_tools
 
 hv.extension('bokeh')            # also loaded by the dashboard; repeating it is harmless
 
 SHOW_WIDTH = 960               # frames are shown at most this wide; the colours are read from the full-size frame
 KINDS = ('Background', 'Chromatophore')
-PLOT_MAX_WIDTH = 1200        # px for the pair of pictures on the page (full screen uses the whole screen)
+PICTURE_WIDTH = 560          # px: each picture's first frame width, before the page script fits the pair to the page
+SIDE_WIDTH = 540             # px: the column beside the pictures (pale edges, clicks, run button)
+SIDE_TOP = 48                # px: space above that column, the height of the pictures' toolbar and title
+CLICK_LIST_HEIGHT = 180      # px: the click list shows 5 clicks (header, 5 rows of 29 px, scrollbar)
 VIEWS = ('Chromatophores (class > 0)', 'Class 0 outline (as CHROMAS shows it)', 'Segmented')
 EDGE_COLOUR = {'Background': '#1b9e77', 'Chromatophore': '#e7298a'}
 
@@ -65,6 +73,17 @@ def frame_from_capture(cap, path, seconds):
                                                    interpolation=cv2.INTER_AREA)
     return {'rgb': rgb, 'small': small, 'width': w, 'height': h, 'time': frame / fps, 'frame': frame,
             'duration': n / fps, 'fps': float(fps), 'path': path}
+
+
+BG_CLICK_PALE_RADIUS = 5      # px: a Background click takes out the pale edge colours in this square around it (11 x 11)
+
+
+def square_bins(rgb, col, row, radius=BG_CLICK_PALE_RADIUS):
+    """Flat indices (as classify uses them) of the 16x16x16 colours in a square of (2 x radius + 1) pixels."""
+    h, w = rgb.shape[:2]
+    patch = rgb[max(0, row - radius):min(h, row + radius + 1), max(0, col - radius):min(w, col + radius + 1)]
+    q = (patch >> 4).astype(np.int64).reshape(-1, 3)
+    return sorted(set((q[:, 0] << 8 | q[:, 1] << 4 | q[:, 2]).tolist()))
 
 
 def sample_colour(rgb, col, row, radius):
@@ -139,6 +158,102 @@ def classify(rgb, table):
     return table.reshape(-1)[q[..., 0] << 8 | q[..., 1] << 4 | q[..., 2]]
 
 
+# Pale chromatophore edges: an expanded yellow or orange chromatophore spreads as thin, pale pigment that a table made
+# from clicks on its centre does not count.  Colours that are warm (yellowish, not the blue-white background), lie just
+# beside pixels the table counts, and are (almost) never seen in clear background, are added as chromatophore.
+# Warmth is Lab b* (yellow +, blue -), not hue: where the pale edge fades into the background its saturation is only
+# 5-30 and its hue is unreliable, so a hue/saturation test (hue 5-30, saturation >= 45) caught 0.2% of it.  On FASTEC
+# 000026 the clear background stays below b* -6 and b* > -2 adds 50 colours: the yellows' largest areas grew by a
+# median 33% (up to 64%), touching none of the clear background.
+PALE_MIN_WARMTH = -2.0      # default; [chromas] pale_min_warmth in config.defaults.toml overrides it (cb.settings)
+PALE_NEAR_PX = 7            # within this many pixels of pigment the table already counts
+PALE_FAR_PX = 15            # 'clear background': further than this from any pigment or coloured pixel
+PALE_SHARE = 0.9            # a colour is added only if at least this share of its pixels are such edges
+PALE_FRAMES = 24            # frames sampled across the video
+
+
+def _warmth(bgr):
+    """Lab b* of every pixel (OpenCV's 0-255 scale minus 128): above 0 yellowish, below 0 bluish."""
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)[..., 2].astype(np.int16) - 128
+
+
+def pale_min_warmth():
+    """The warmth a missed pixel needs to count as pale pigment: [chromas] pale_min_warmth, else PALE_MIN_WARMTH."""
+    try:
+        return float(cb.settings().get('pale_min_warmth', PALE_MIN_WARMTH))
+    except Exception:
+        return PALE_MIN_WARMTH
+
+
+_FRAME_CACHE = {'key': None, 'frames': None}
+_FRAME_LOCK = threading.Lock()
+
+
+def sampled_frames(video, n_frames=PALE_FRAMES):
+    """[(colour index of every pixel (uint16, as classify uses it), Lab b* warmth (int16)), ...] for n_frames frames
+    spread over the video.  Reading them (jumping through the video) is most of a pale-edge search, so the frames of
+    the last video searched are kept in memory (about 3 bytes per pixel per frame: ~100 MB for 24 frames of
+    1350 x 1076) until another video is searched or the file changes."""
+    p = Path(str(video))
+    st = p.stat()
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, int(n_frames))
+    with _FRAME_LOCK:
+        if _FRAME_CACHE['key'] == key:
+            return _FRAME_CACHE['frames']
+    cap = cv2.VideoCapture(str(p))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    frames = []
+    for f in np.linspace(0, max(total - 1, 0), n_frames).astype(int):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(f))
+        ok, bgr = cap.read()
+        if not ok:
+            continue
+        q = (cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) >> 4).astype(np.uint16)
+        frames.append((q[..., 0] << 8 | q[..., 1] << 4 | q[..., 2], _warmth(bgr)))
+    cap.release()
+    with _FRAME_LOCK:
+        _FRAME_CACHE['key'], _FRAME_CACHE['frames'] = key, frames
+    return frames
+
+
+def pale_edge_bins(video, table, n_frames=PALE_FRAMES, min_share=PALE_SHARE, min_warmth=None):
+    """(flat indices of the 16x16x16 colours to add, report) for a table on a video: the warm (yellow-orange) colours
+    found next to counted pigment but not counted themselves, kept only when they (almost) never occur in clear
+    background.  min_warmth: Lab b* a pixel needs (None = pale_min_warmth()).  The report also gives it.
+    The report: frames sampled, colours added, edge pixels gained and background pixels that the added colours cover
+    (count and share)."""
+    flat = np.asarray(table).reshape(-1)
+    min_warmth = pale_min_warmth() if min_warmth is None else float(min_warmth)
+    edge, clear = np.zeros(4096), np.zeros(4096)
+    near_k = np.ones((2 * PALE_NEAR_PX + 1,) * 2, np.uint8)
+    far_k = np.ones((2 * PALE_FAR_PX + 1,) * 2, np.uint8)
+    frames = sampled_frames(video, n_frames)
+    for k, warmth in frames:
+        counted = flat[k] > 0
+        coloured = warmth > min_warmth
+        missed = coloured & ~counted & (cv2.dilate(counted.astype(np.uint8), near_k) > 0)
+        background = cv2.dilate((counted | coloured).astype(np.uint8), far_k) == 0
+        edge += np.bincount(k[missed], minlength=4096)
+        clear += np.bincount(k[background], minlength=4096)
+    sampled = len(frames)
+    cand = np.where((edge > 0) & (flat == 0))[0]
+    add = cand[edge[cand] / (edge[cand] + clear[cand]) >= min_share]
+    report = {'frames': sampled, 'colours_added': int(len(add)), 'edge_px_gained': int(edge[add].sum()),
+              'edge_px_missed': int(edge[cand].sum()), 'background_px': int(clear[add].sum()),
+              'background_share_pct': round(100.0 * float(clear[add].sum()) / max(float(clear.sum()), 1.0), 4),
+              'min_warmth': min_warmth}
+    return add, report
+
+
+def with_pale_edges(table, bins):
+    """The table with the colours `bins` (from pale_edge_bins) counted as chromatophore (class 1); colours the table
+    already counts keep their class."""
+    out = np.asarray(table, dtype=np.uint8).copy().reshape(-1)
+    bins = np.asarray(bins, dtype=np.int64)
+    out[bins[out[bins] == 0]] = 1
+    return out.reshape(16, 16, 16)
+
+
 def outline(mask, thickness=1):
     """Boundary pixels of a boolean mask (as a boolean array)."""
     m = mask.astype(np.uint8)
@@ -148,14 +263,21 @@ def outline(mask, thickness=1):
     return edge.astype(bool)
 
 
-def preview_image(rgb, table, view):
-    """The right-hand picture: the frame with the result of the table drawn on it."""
+PALE_SHOWN = (0, 190, 255)     # preview colour of the pixels that only the added pale edge colours count
+
+
+def preview_image(rgb, table, view, clicked_table=None):
+    """The right-hand picture: the frame with the result of the table drawn on it.  With clicked_table (the table from
+    the clicks alone, when pale edges were added), the pixels only the pale edge colours count are shown in cyan."""
     if table is None:
         return rgb
     cls = classify(rgb, table)
-    if view == VIEWS[0]:                                        # chromatophore pixels in magenta
+    pale = (cls > 0) & (classify(rgb, clicked_table) == 0) if clicked_table is not None else None
+    if view == VIEWS[0]:                                        # chromatophore pixels in magenta, pale edges in cyan
         out = rgb.astype(np.float32)
         out[cls > 0] = 0.4 * out[cls > 0] + 0.6 * np.array([255, 0, 255], np.float32)
+        if pale is not None:
+            out[pale] = 0.2 * out[pale] + 0.8 * np.array(PALE_SHOWN, np.float32)
         return out.astype(np.uint8)
     if view == VIEWS[1]:                                        # what CHROMAS draws: the outline of class 0
         out = rgb.copy()
@@ -164,6 +286,8 @@ def preview_image(rgb, table, view):
     out = np.empty_like(rgb)                                    # the two classes as flat colours
     out[cls == 0] = (225, 235, 245)
     out[cls > 0] = (70, 20, 90)
+    if pale is not None:
+        out[pale] = PALE_SHOWN
     return out
 
 
@@ -184,6 +308,8 @@ class ColourPicker(param.Parameterized):
         self.clicks = []                                        # dicts: kind, time, x, y, rgb
         self.frame = None
         self.table = None
+        self.clicked_table = None                               # the table from the clicks alone (no pale edges)
+        self.pale_bins = None                                   # pale edge colours added with the button (or None)
         self._tap = None
         # live slider: a background thread reads the newest slider position from a video kept open; frames are shown
         # on the server's own thread, one at a time, so positions passed while one is on its way are skipped
@@ -191,7 +317,8 @@ class ColourPicker(param.Parameterized):
         self._live = {'want': None, 'running': False, 'cap': None, 'path': None, 'shown': threading.Event()}
         self._live_lock = threading.Lock()
 
-        self.load_btn = pn.widgets.Button(name='Load video', button_type='primary', width=130)
+        self.load_btn = pn.widgets.Button(name='Load video', button_type='primary', width=130,
+                                          css_classes=['gl-fit-anchor'])   # the pictures are sized so that this button and the run button both fit on screen
         self.slider = pn.widgets.FloatSlider(name='Frame time (s)', start=0, end=1, step=0.04, value=0, width=520,
                                              disabled=True)
         self.kind = pn.widgets.RadioButtonGroup(name='Next click is', options=list(KINDS), value=KINDS[0],
@@ -204,18 +331,27 @@ class ColourPicker(param.Parameterized):
         self.tolerance = pn.widgets.FloatSlider(name='Background tolerance', start=4, end=30, step=1, value=14, width=200)
         self.prev_btn = pn.widgets.Button(name='\u25c0 Previous suggestion', width=200, disabled=True)
         self.next_btn = pn.widgets.Button(name='Next suggestion \u25b6', width=200, disabled=True)
-        self.hist_label = pn.pane.Markdown('', width=420)
+        self.hist_label = pn.pane.Markdown('', width=600)
         self.hist, self.hist_i = [], -1         # suggestions tried on the frame, so you can go back and forth between them
         self.undo_btn = pn.widgets.Button(name='Undo last click', width=130)
         self.remove_btn = pn.widgets.Button(name='Remove ticked', width=130)
         self.clear_btn = pn.widgets.Button(name='Clear all', width=100)
         self.list = pn.widgets.Tabulator(self._clicks_df(), theme='midnight', show_index=False, disabled=True,
-                                         selectable='checkbox', height=190, width=520)
+                                         selectable='checkbox', height=CLICK_LIST_HEIGHT, width=SIDE_WIDTH - 20)
         self.msg = pn.pane.Alert('', alert_type='info', visible=False, sizing_mode='stretch_width')
-        self.stats = pn.pane.Markdown('', width=640)
+        self.stats = pn.pane.Markdown('', width=SIDE_WIDTH - 20)
         self.run_btn = pn.widgets.Button(name='Use these colours and run CHROMAS', button_type='primary', disabled=True,
-                                         width=300)
-        self.plot = pn.Column(pn.pane.Markdown('*Choose or type the video in the Video box above, then press **Load video**.*'), sizing_mode='stretch_width')
+                                         width=300, css_classes=['gl-fit-anchor-bottom'])   # on screen with Load video
+        # one tick box beside the pictures: ticked = the pale edge colours are found and added (cyan in the preview);
+        # unticked = taken out again.  _pale_quiet: set while the code itself changes the box, so no search starts
+        self.pale_box = pn.widgets.Checkbox(name='Add pale edges (yellow, orange chromatophores)', value=False,
+                                            disabled=True, width=360, margin=(8, 10, 0, 10))
+        self._pale_quiet = False
+        self.pale_note = pn.pane.Markdown('', width=SIDE_WIDTH - 20)
+        # replace a dataset of the same name (off by default; unticks itself after each run)
+        self.overwrite_box = pn.widgets.Checkbox(name='Overwrite a dataset of the same name (old CHROMAS result goes to '
+                                                 'the trash)', value=False, width=SIDE_WIDTH - 20)
+        self.plot = pn.Column(pn.pane.Markdown('*Choose or type the video in the Video box above, then press **Load video**.*'))
 
         self.load_btn.on_click(self._load)
         self.suggest_btn.on_click(lambda _: self._suggest())
@@ -226,6 +362,7 @@ class ColourPicker(param.Parameterized):
         self.remove_btn.on_click(self._remove)
         self.clear_btn.on_click(self._clear)
         self.run_btn.on_click(self._run)
+        self.pale_box.param.watch(self._pale_ticked, 'value')
         self.view.param.watch(lambda *_: self._touch(), 'value')
         self.list.param.watch(lambda *_: self._touch(), 'selection')     # ticking a row rings that click on the frame
 
@@ -242,16 +379,27 @@ class ColourPicker(param.Parameterized):
                 '    - **Background** wherever chromatophore colour has spread into the background;\n'
                 '    - **Chromatophore** on any pigment that is missing, in its dark centre, not its soft edge.\n'
                 '4. Move the slider to check other frames before you run: the table is made from the colours, wherever '
-                'they were clicked.\n\n'
+                'they were clicked.\n'
+                '5. Yellow and orange chromatophores spread as thin, pale pigment when they expand, which clicks on '
+                'their centres can miss (their area then stops growing too early). Tick **Add pale edges** beside the '
+                'pictures: it adds those colours and the preview shows them in **cyan**. Check a frame where the '
+                'yellow chromatophores are expanded. The run uses exactly the colours the preview shows: pale edges '
+                'are included only while the box is ticked.\n\n'
                 '**Suggest colours settings:** more **Colour groups** finds finer colours; a higher **Background '
                 'tolerance** counts more of the groups as background.', sizing_mode='stretch_width', max_width=900),
+            # compact: Load video and the run button fit on one screen with the pictures (plot_tools fits their size);
+            # the clicks, pale edges and the run button sit beside the pictures, where a height-limited pair leaves room
             pn.Row(self.load_btn, self.slider),
-            pn.Row(self.suggest_btn, self.groups, self.tolerance),
-            pn.Row(self.prev_btn, self.next_btn, self.hist_label),
-            pn.Row(self.kind, pn.Spacer(width=20), self.radius),
-            self.view, self.msg, self.plot, self.stats,
-            pn.Row(self.undo_btn, self.remove_btn, self.clear_btn),
-            self.list, self.run_btn,
+            pn.Row(self.suggest_btn, self.groups, self.tolerance, self.prev_btn, self.next_btn, self.hist_label),
+            pn.Row(self.kind, pn.Spacer(width=20), self.radius, self.view),
+            self.msg,
+            # gl-fit-row / gl-fit-side: the page script sizes the pictures to the row's width less the side column
+            pn.Row(self.plot,
+                   pn.Column(pn.Spacer(height=SIDE_TOP),           # level with the top of the pictures (under the toolbar)
+                             self.pale_box, self.pale_note, self.stats,
+                             pn.Row(self.undo_btn, self.remove_btn, self.clear_btn),
+                             self.list, self.run_btn, self.overwrite_box, width=SIDE_WIDTH, css_classes=['gl-fit-side']),
+                   sizing_mode='stretch_width', css_classes=['gl-fit-row']),
             sizing_mode='stretch_width')
 
     # clicks ----------------------------------------------------------------------------------
@@ -265,8 +413,11 @@ class ColourPicker(param.Parameterized):
             return
         w, h = self.frame['width'], self.frame['height']
         col, row = int(np.clip(x, 0, w - 1)), int(np.clip(h - y, 0, h - 1))      # y points up in the plot
-        self.clicks.append({'kind': self.kind.value, 'time': self.frame['time'], 'x': col, 'y': row, 'by': 'you',
-                            'rgb': sample_colour(self.frame['rgb'], col, row, self.radius.value)})
+        click = {'kind': self.kind.value, 'time': self.frame['time'], 'x': col, 'y': row, 'by': 'you',
+                 'rgb': sample_colour(self.frame['rgb'], col, row, self.radius.value)}
+        if click['kind'] == KINDS[0]:                           # your Background clicks win over pale edges there
+            click['square_bins'] = square_bins(self.frame['rgb'], col, row)
+        self.clicks.append(click)
         self._changed()
 
     def _undo(self, _):
@@ -290,9 +441,38 @@ class ColourPicker(param.Parameterized):
         bg = [c['rgb'] for c in self.clicks if c['kind'] == KINDS[0]]
         ch = [c['rgb'] for c in self.clicks if c['kind'] == KINDS[1]]
         self.table = build_table(bg, ch) if bg and ch else None
+        self.clicked_table = self.table
+        active = self._pale_active()
+        if self.table is not None and len(active):
+            self.table = with_pale_edges(self.table, active)
+        self._pale_note_update()
         self.list.value = self._clicks_df()
         self.run_btn.disabled = self.table is None
+        self.pale_box.disabled = self.table is None and not self.pale_box.value     # a ticked box can always be unticked
         self._touch()
+
+    def _pale_excluded(self):
+        """The pale colours your own Background clicks took out (colours in the square around each click)."""
+        out = set()
+        for c in self.clicks:
+            if c['kind'] == KINDS[0] and c.get('by') == 'you':
+                out.update(c.get('square_bins', ()))
+        return out
+
+    def _pale_active(self):
+        """The pale edge colours in use: those found by the search, less the ones your Background clicks took out."""
+        if self.pale_bins is None or not len(self.pale_bins):
+            return np.array([], dtype=np.int64)
+        excluded = self._pale_excluded()
+        return np.array([b for b in np.asarray(self.pale_bins).tolist() if b not in excluded], dtype=np.int64)
+
+    def _pale_note_update(self):
+        """The search's report, plus how many of its colours your Background clicks took out."""
+        base = getattr(self, '_pale_report', '')
+        if not base or self.pale_bins is None:
+            return
+        n_out = len(self.pale_bins) - len(self._pale_active())
+        self.pale_note.object = base + (f' **{n_out} left out** where you clicked Background.' if n_out else '')
 
     def _touch(self):
         self._update_stats()
@@ -324,6 +504,9 @@ class ColourPicker(param.Parameterized):
             self._show(f'Could not load the video: {exc}', 'danger')
             return
         self._show('')
+        if self.pale_bins is not None and getattr(self, '_pale_video', None) != self.frame['path']:
+            self.pale_bins, self.pale_note.object, self._pale_report = None, '', ''   # found for another video
+            self._set_pale_box(False)
         f = self.frame
         self.slider.disabled = False
         self.slider.end = max(f['duration'] - 1.0 / f['fps'], 0.1)
@@ -470,13 +653,15 @@ class ColourPicker(param.Parameterized):
 
     def _build_plot(self):
         f = self.frame
-        # the two pictures stretch to the width they get, at a FIXED height on the page (data_aspect keeps the frame's
-        # shape by widening the view, not by changing the height).  Height must not follow width: on some window
-        # sizes that fed back through the page's scrollbar and froze the browser.  The toolbar's full-screen button
-        # makes them fill the screen.
-        pane_opts = dict(responsive=True, data_aspect=1, min_width=280, xaxis=None, yaxis=None,
-                         active_tools=['wheel_zoom'], tools=['wheel_zoom', 'pan', 'reset'], toolbar='above')
-        plot_height = int(min(max(PLOT_MAX_WIDTH / 2 * f['height'] / max(f['width'], 1), 220), 560)) + 40
+        # the two pictures get an explicit frame size with the frame's shape; the page script (plot_tools.fit_pair_hook
+        # / FULLSCREEN_FIT_JS) sets it to half the page width each, and the pane has no fixed height, so there is no
+        # blank band under them.  Not Bokeh's responsive 'scale_both': in Edge it left them at their minimum size.
+        # The script guards against the scrollbar feedback that once froze the browser.  Full screen fills the screen.
+        ratio = f['height'] / max(f['width'], 1)
+        pane_opts = dict(frame_width=PICTURE_WIDTH, frame_height=int(round(PICTURE_WIDTH * ratio)), xaxis=None, yaxis=None,
+                         border=1,                     # thin border: the two pictures sit close together
+                         active_tools=['wheel_zoom'], tools=['wheel_zoom', 'pan', 'reset'], toolbar='above',
+                         hooks=[plot_tools.fit_pair_hook(ratio)])
         stream = hv.streams.Params(self, ['version'])
 
         def left(version):
@@ -502,16 +687,91 @@ class ColourPicker(param.Parameterized):
             return layers
 
         def right(version):
-            return self._rgb(preview_image(self.frame['small'], self.table, self.view.value)).opts(
+            pale = self.clicked_table if self.pale_bins is not None and len(self.pale_bins) else None
+            return self._rgb(preview_image(self.frame['small'], self.table, self.view.value, pale)).opts(
                 title='Preview: ' + self.view.value, **pane_opts)
 
         left_map = hv.DynamicMap(left, streams=[stream])
         self._tap = hv.streams.Tap(source=left_map)
         self._tap.add_subscriber(self._on_tap)
         layout = (left_map * hv.DynamicMap(marks, streams=[stream])) + hv.DynamicMap(right, streams=[stream])
-        self.plot[:] = [pn.Column(pn.pane.HoloViews(layout.opts(shared_axes=True), linked_axes=True,
-                                                    sizing_mode='stretch_width', height=plot_height),
-                                  sizing_mode='stretch_width', max_width=PLOT_MAX_WIDTH)]
+        # the pair keeps its own size (no stretching), so the two pictures sit side by side with no gap between them
+        self.plot[:] = [pn.pane.HoloViews(layout.opts(shared_axes=True), linked_axes=True)]
+
+    # pale edges ------------------------------------------------------------------------------
+    def _set_pale_box(self, value):
+        """Tick or untick the box without starting (or undoing) a search."""
+        self._pale_quiet = True
+        try:
+            self.pale_box.value = value
+        finally:
+            self._pale_quiet = False
+
+    def _pale_ticked(self, event):
+        if self._pale_quiet:
+            return
+        if event.new:
+            self._add_pale(None)
+        else:
+            self._remove_pale(None)
+
+    def _add_pale(self, _):
+        if self.table is None or self.frame is None:
+            self.pale_note.object = '*Click at least one Background and one Chromatophore colour first.*'
+            self._set_pale_box(False)
+            return
+        self.pale_bins, self._pale_report = None, ''
+        self._changed()                                         # the table from the clicks alone
+        path, table = self.frame['path'], self.table
+        first = _FRAME_CACHE['key'] is None or _FRAME_CACHE['key'][0] != str(Path(str(path)).resolve())
+        self.run_btn.disabled = True                            # while it looks (unticking the box cancels it)
+        self.pale_note.object = ('⏳ *Looking for pale edges' + (' (reading 24 frames of the video; the first search '
+                                 'takes a while)...*' if first else '...*'))
+        self._pale_job = job = getattr(self, '_pale_job', 0) + 1
+        if self._doc is None:                                   # no server session (tests): search here
+            self._pale_search(job, path, table)
+            return
+        threading.Thread(target=self._pale_search, args=(job, path, table), daemon=True).start()
+
+    def _pale_search(self, job, path, table):
+        """Background thread: the search, then its result is shown on the server's own thread."""
+        try:
+            result = pale_edge_bins(path, table)
+        except Exception as exc:
+            result = exc
+        if self._doc is None:
+            self._pale_found(job, path, result)
+        else:
+            self._doc.add_next_tick_callback(partial(self._pale_found, job, path, result))
+
+    def _pale_found(self, job, path, result):
+        if job != getattr(self, '_pale_job', 0) or not self.pale_box.value:
+            return                                              # unticked, or a newer search started, meanwhile
+        self.pale_box.disabled = False
+        if isinstance(result, Exception):
+            self.pale_note.object = f'Could not look for pale edges: {result}'
+            self._set_pale_box(False)
+            self._changed()
+            return
+        bins, rep = result
+        self.pale_bins, self._pale_video = bins, path
+        self._changed()
+        if not len(bins):
+            self._pale_report = ''
+            self.pale_note.object = f'No pale edges missing ({rep["frames"]} frames checked).'
+            return
+        self._pale_report = (
+            f'**Added {rep["colours_added"]} pale colour{"s" if rep["colours_added"] != 1 else ""}**: '
+            f'{rep["edge_px_gained"]:,} pale-edge pixels ({100 * rep["edge_px_gained"] / max(rep["edge_px_missed"], 1):.0f}% '
+            f'of those missed), {rep["background_share_pct"]:g}% of clear background. Cyan in the preview; the run uses them. '
+            'Click **Background** on a cyan spot that is not pigment to leave its colours out.')
+        self._pale_note_update()
+
+    def _remove_pale(self, _):
+        self._pale_job = getattr(self, '_pale_job', 0) + 1     # a search still running is ignored when it ends
+        self.pale_box.disabled = False
+        self.pale_bins, self.pale_note.object, self._pale_report = None, '', ''
+        self._changed()
 
     # run -------------------------------------------------------------------------------------
     def _run(self, _):
@@ -526,6 +786,11 @@ class ColourPicker(param.Parameterized):
             self._show('The Video box now names a different video from the one loaded here. Press **Load video** '
                        'again, or put the loaded video\'s name back.', 'warning')
             return
+        # the run uses the table exactly as the preview shows it: pale edges only if added with the button
+        n_pale = len(self._pale_active())
+        pale_text = (f' Pale edges: the {n_pale} colour{"s" if n_pale != 1 else ""} added with **Add pale edges** are '
+                     'included.' if n_pale else ' No pale edges were added (tick **Add pale edges** before running to '
+                     'include them).')
         out = cb.settings()['output_dir']
         out.mkdir(parents=True, exist_ok=True)
         candidate = out / '_picker_candidate.npz'                 # checked first, so a bad table is never kept for reuse
@@ -535,17 +800,33 @@ class ColourPicker(param.Parameterized):
             self._show(problem, 'danger')
             return
         name = self.name_in.value.strip() if self.name_in is not None else ''
-        used = cb.dataset_in_use(name or video.stem)
-        if used:                                                    # before saving, so that dataset's table is not replaced
-            self._show(f'A dataset named "{name or video.stem}" already exists ({"; ".join(used)}). Type a new name in the '
-                       f'Dataset name box, for example "{cb.free_dataset_name(name or video.stem)}", or delete the old '
-                       'dataset in the Datasets table first.', 'warning')
+        dataset = name or video.stem
+        used = cb.dataset_in_use(dataset)
+        replaced = ''
+        if used and not self.overwrite_box.value:                  # before saving, so that dataset's table is not replaced
+            self._show(f'A dataset named "{dataset}" already exists ({"; ".join(used)}). Type a new name in the '
+                       f'Dataset name box, for example "{cb.free_dataset_name(dataset)}", tick **Overwrite a dataset of '
+                       'the same name** under the run button, or delete the old dataset in the Datasets table first.',
+                       'warning')
             return
+        if used:
+            # overwrite: the same steps as the Datasets table's buttons.  The dashboard copy (database rows, export and
+            # Activation folders) is removed; the CHROMAS result goes to the trash, so Restore can bring it back.
+            self.overwrite_box.value = False                        # one run only: never carried over to the next
+            try:
+                cb.remove_dataset(dataset, also_lookup=False, log=lambda *_: None)
+                if cb.locate_results().get(dataset, {}).get('where') in ('here', 'archived'):
+                    cb.trash_result(dataset, log=lambda *_: None)
+            except Exception as exc:
+                self._show(f'Could not overwrite "{dataset}": {exc}', 'danger')
+                return
+            replaced = (f' The old "{dataset}" was taken out of the dashboard and its CHROMAS result moved to the trash '
+                        '(Datasets table: Restore CHROMAS result brings it back).')
         final = out / f'{name or video.stem}.lookup_table.npz'      # named after the dataset, so another run's table is not replaced
         save_table(final, self.table)
         error = self.on_run(final)
         if error:
-            self._show(error, 'warning')
+            self._show(error + replaced, 'warning')
         else:
-            self._show(f'Started CHROMAS with these colours. They are saved as {final.name}; the next run of this '
-                       'video or dataset name reuses them when you press **Run CHROMAS** with lookup.', 'success')
+            self._show(replaced.strip() + (' ' if replaced else '') + f'Started CHROMAS with these colours. They are saved as {final.name}; the next run of this '
+                       'video or dataset name reuses them when you press **Run CHROMAS** with lookup.' + pale_text, 'success')

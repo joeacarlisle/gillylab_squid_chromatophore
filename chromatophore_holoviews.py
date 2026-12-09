@@ -363,13 +363,14 @@ def _wide(view):
     return pn.panel(view, sizing_mode='stretch_width')
 
 
-signal_page = pn.Column(
-    pn.pane.Markdown('## Signal and states'), _wide(view_signal),
-    pn.pane.Markdown('## Spectrogram'), _wide(view_spectro),
-    pn.pane.Markdown('## Episodes'), _wide(view_episodes),
-    pn.pane.Markdown('## Phase between squid'), _wide(view_phase),
-    pn.pane.Markdown('## Tracking'), _wide(view_tracking),
-    pn.pane.Markdown('## Setup'), _wide(view_setup), sizing_mode='stretch_width')
+def _signal_sections():
+    # pn.panel() runs a bound function at once, so these are made only when the Signal tab is first opened
+    return [pn.pane.Markdown('## Signal and states'), _wide(view_signal),
+            pn.pane.Markdown('## Spectrogram'), _wide(view_spectro),
+            pn.pane.Markdown('## Episodes'), _wide(view_episodes),
+            pn.pane.Markdown('## Phase between squid'), _wide(view_phase),
+            pn.pane.Markdown('## Tracking'), _wide(view_tracking),
+            pn.pane.Markdown('## Setup'), _wide(view_setup)]
 dataset_sel, dataset_info, _ = dataset_state.make_selector()
 
 
@@ -383,7 +384,8 @@ class _LazyTab(pn.Column):
     def build(self):
         if self._build is not None:
             build, self._build = self._build, None
-            self.objects = [build()]
+            built = build()
+            self.objects = list(built) if isinstance(built, list) else [built]   # a list: its items go in directly (flat)
 
 
 FIRST_TAB = 1                   # Datasets: built with the page; the others when first opened
@@ -392,7 +394,7 @@ TAB_VIEWS = [('1 Video', _LazyTab(video_panel)), ('2 Datasets', datasets_panel(d
              ('4 Activation', _LazyTab(lambda: activation_panel(dataset_sel))),
              ('5 CHROMAS Reports', _LazyTab(lambda: supplemental_panel(dataset_sel))),
              ('6 Advanced Analytics', _LazyTab(lambda: customized_panel(dataset_sel))),
-             ('7 Training', _LazyTab(training_panel)), ('Signal', signal_page)]
+             ('7 Training', _LazyTab(training_panel)), ('Signal', None)]   # Signal: set below, once its parts exist
 
 BANNER_SYNTHETIC = ('**Prototype.** This video is synthetic (two drawn shapes with known flashing and flickering), so the '
                     'results can be checked against the truth. Real footage will need ROI boxes and tuned thresholds.')
@@ -408,17 +410,22 @@ def _banner_impl(video_id):
 
 banner = pn.bind(_banner_impl, video_select)
 
-top = pn.Column(pn.Row(pn.Column(video_pane, time_slider, width=660),
-                       pn.Column(pn.pane.Markdown('**ROI boxes at the video position**', margin=(0, 10, 0, 10)), view_frame, width=460)),
-                pn.pane.Markdown('### Summary'), summary, sizing_mode='stretch_width')
+
+def _signal_tab():
+    """The Signal tab's contents, made the first time it is opened: until then none of its plots, queries or the
+    video frame are worked out, so the page opens on the Datasets tab without them."""
+    top = pn.Column(pn.Row(pn.Column(video_pane, time_slider, width=660),
+                           pn.Column(pn.pane.Markdown('**ROI boxes at the video position**', margin=(0, 10, 0, 10)), view_frame, width=460)),
+                    pn.pane.Markdown('### Summary'), summary, sizing_mode='stretch_width')
+    return [banner, top, *_signal_sections()]
 
 # The video, the ROI boxes, the summary and the sidebar controls belong to the Signal tab;
 # they are hidden while a CHROMAS tab (Video, Datasets, Chromatophores, Activation, CHROMAS Reports, Advanced Analytics, Training) is open, which show the dataset choice.
 CHROMAS_TABS = (0, 1, 2, 3, 4, 5, 6)
 # The Signal tab: video, ROI boxes and summary on top, then the sections.  The tab bar is at the top of the page.
 # One flat Column: with the video and summary in a nested Column, Bokeh 3.9 drew the responsive plots below them
-# with no width (empty plots).
-TAB_VIEWS[-1] = ('Signal', pn.Column(banner, top, *signal_page.objects, sizing_mode='stretch_width'))
+# with no width (empty plots).  _signal_tab returns a list, so its parts go straight into the _LazyTab column.
+TAB_VIEWS[-1] = ('Signal', _LazyTab(_signal_tab))
 tabs = pn.Tabs(*TAB_VIEWS, active=FIRST_TAB, dynamic=True, sizing_mode='stretch_width')
 # ── Add a video: point to a file and play it ─────────────────────────────────────────────────────────────────────
 # The analysis runs in main.py (another process), which cannot write the database while this page holds it open
