@@ -27,6 +27,10 @@ their minimum size in one browser (Edge, 2026-12-08) while it worked in Chromium
 through the page's scrollbar (bigger -> scrollbar -> narrower -> smaller -> no scrollbar ...), which once froze the
 browser, so a frame is only resized when its width is off by more than 12 px (a scrollbar changes it by about 8),
 and never while a plot is full screen.
+
+Browser zoom (Ctrl + / -): the window's size is taken as it would be at 100% zoom (CSS size times the zoom, from
+devicePixelRatio), so the pair keeps its size in CSS pixels and grows and shrinks on screen with the text, as the rest
+of the page does.  Zoomed in, the page may then need scrolling, as any page does.
 """
 import base64
 import contextlib
@@ -97,6 +101,22 @@ FULLSCREEN_FIT_JS = r"""
 
   // picture pairs that fit their height to their width (tag 'gl_fit_pair:<height/width>', see the module docstring)
   var fitted = new WeakSet(), pairs = [];
+  // browser zoom (Ctrl + / -): the pair is sized from the window, which in CSS pixels shrinks as the zoom grows, so it
+  // would keep the same size on screen while the text grows.  zoom() is the zoom relative to the page's first view
+  // (devicePixelRatio, which includes the zoom, over its value at 100% zoom); the window's size is scaled by it
+  // before fitting, so the pictures grow and shrink with the text.  The 100% value is estimated once from
+  // outerWidth / innerWidth (the zoom on a normal window), rounded to the browser's zoom steps, 100% when unclear.
+  var baseDpr = (function () {
+    var dpr = window.devicePixelRatio || 1, z = 1;
+    if (window.outerWidth && window.innerWidth) {
+      var est = window.outerWidth / window.innerWidth, steps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25,
+        1.5, 1.75, 2, 2.5, 3, 4, 5], best = 1;
+      for (var i = 0; i < steps.length; i++) { if (Math.abs(steps[i] - est) < Math.abs(best - est)) { best = steps[i]; } }
+      if (Math.abs(best - est) < 0.04 * best) { z = best; }
+    }
+    return dpr / z;
+  })();
+  function zoom() { return (window.devicePixelRatio || 1) / baseDpr; }
   function pairRatio(m) {
     var tags = m.tags || [];
     for (var i = 0; i < tags.length; i++) {
@@ -143,27 +163,28 @@ FULLSCREEN_FIT_JS = r"""
     }
     return best;
   }
-  function pairWidth(grid) {
+  function pairWidth(grid, z) {
     // the width for the pair: inside a 'gl-fit-row', the row's width less its 'gl-fit-side' column (the pair keeps its
     // own size there, so it cannot measure itself); otherwise the width of the pair's parent
     for (var v = grid.parent; v; v = v.parent) {
       var cls = (v.model && v.model.css_classes) || [];
       if (cls.indexOf('gl-fit-row') >= 0) {
         var side = walk(v, []).filter(function (x) { return ((x.model && x.model.css_classes) || []).indexOf('gl-fit-side') >= 0; })[0];
-        return v.el.clientWidth - (side ? side.el.offsetWidth : 0) - 30;
+        return v.el.clientWidth * z - (side ? side.el.offsetWidth : 0) - 30;
       }
     }
     var host = grid.parent ? grid.parent.el : grid.el.parentElement;
-    return host ? host.clientWidth : 0;
+    return host ? host.clientWidth * z : 0;
   }
   function fitPair(grid, ratio) {
     if (document.fullscreenElement || document.webkitFullscreenElement) { return; }
-    var w = pairWidth(grid);
+    var z = zoom();                                             // window sizes as at 100% zoom (in CSS pixels)
+    var w = pairWidth(grid, z);
     if (!w) { return; }
     var fw = Math.floor(w / 2) - 30;                            // each frame: half the width less its borders
     // height: from the anchor above the pair (css class 'gl-fit-anchor', e.g. the picker's Load video button) down
     // to the row just under the pair must fit in the window; no anchor: the pair within 90% of the window
-    var maxFh = Math.round(window.innerHeight * 0.9) - 90;
+    var maxFh = Math.round(window.innerHeight * z * 0.9) - 90;
     var anchor = anchorAbove(grid.el.getBoundingClientRect().top);
     if (anchor) {
       var gr = grid.el.getBoundingClientRect();
@@ -172,7 +193,7 @@ FULLSCREEN_FIT_JS = r"""
       // depend on the pair's size, so it is left out (counting it would shrink the pair towards nothing).
       var bottom = anchorBelow(gr);
       var below = bottom ? bottom.getBoundingClientRect().bottom - gr.bottom + 10 : 20;
-      maxFh = Math.min(maxFh, visibleHeight(grid.el) - above - below - 60);   // 60: titles, toolbar
+      maxFh = Math.min(maxFh, visibleHeight(grid.el) * z - above - below - 60);   // 60: titles, toolbar
     }
     maxFh = Math.max(maxFh, 150);
     if (fw * ratio > maxFh) { fw = Math.floor(maxFh / ratio); }

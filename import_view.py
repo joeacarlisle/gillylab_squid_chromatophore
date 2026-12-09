@@ -18,6 +18,7 @@ import threading
 import time
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 import table_files as tables   # Parquet tables (table_files.py; not PyTables)
 import panel as pn
@@ -118,7 +119,83 @@ def run_summary(exp, db=None):
     for key, name in (('slices', 'slice step'), ('clusters', 'grouping'), ('motor_units', 'motor units')):
         out[name] = ('stale' if stale else 'yes') if found.get(key) else 'no'
     out['colours'] = (exp / 'lookup_table.npz').exists()
+    rs = dict(ri.get('run_settings') or {})
+    if len(rs) < 5:                                         # older result: the settings from the run log
+        for k, v in _settings_from_log().get(exp.name, {}).items():
+            rs.setdefault(k, v)
+    try:                                                    # focus and min chunk are also in the result itself
+        attrs = json.loads((exp / 'info.json').read_text(encoding='utf-8')).get('attrs', {})
+        rs.setdefault('focus_threshold', attrs.get('focus_threshold'))
+        rs.setdefault('min_chunk_frames', attrs.get('min_chunk_duration'))
+    except (OSError, ValueError):
+        pass
+    out['run_settings'] = rs
+    out['table'] = _table_info(exp) if out['colours'] else ('', '', '')
     return out
+
+
+_LOG_SETTINGS = {'mtime': None, 'by_dataset': {}}
+_RUN_FLAGS = {'--focus-threshold': ('focus_threshold', float), '--min-chunk-duration': ('min_chunk_frames', int),
+              '--cleanqueen-dilation-iterations': ('mask_widening', int), '--remove-border': ('border', int),
+              '--cleanqueen-min-area': ('min_territory_area', int),
+              '-cqd': ('mask_widening', int), '-rb': ('border', int), '-cma': ('min_territory_area', int)}
+
+
+_CHROMAS_AREA_DEFAULTS = {'mask_widening': 10, 'border': 40, 'min_territory_area': 200}   # chromas run / area defaults
+
+
+def _settings_from_log():
+    """{dataset: settings} from the commands in processed/chromas_last_run.log (`chromas run` and `chromas area`, the
+    later ones winning), for results made before the settings were recorded with them (run_info.json).  Read again only
+    when the log changes."""
+    log = cb.PROCESSED_DIR / 'chromas_last_run.log'
+    m = _mtime(log)
+    if m == _LOG_SETTINGS['mtime']:
+        return _LOG_SETTINGS['by_dataset']
+    out = {}
+    try:
+        with open(log, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if not line.startswith('> ') or ('chromas.exe run ' not in line and 'chromas.exe area ' not in line):
+                    continue
+                parts = line[2:].split()
+                if 'run' in parts[1:2]:
+                    zarr = parts[parts.index('--output-name') + 1] if '--output-name' in parts else None
+                else:
+                    zarr = parts[2] if len(parts) > 2 else None
+                if not zarr or not zarr.endswith('.zarr'):
+                    continue
+                ds = re.split(r'[\\/]', zarr)[-1][:-5]
+                rec = out.setdefault(ds, {})
+                rec.update(_CHROMAS_AREA_DEFAULTS)              # a flag left out: CHROMAS's own default was used
+                for i, tok in enumerate(parts[:-1]):
+                    if tok in _RUN_FLAGS:
+                        key, kind = _RUN_FLAGS[tok]
+                        try:
+                            rec[key] = kind(parts[i + 1])
+                        except ValueError:
+                            pass
+    except OSError:
+        pass
+    _LOG_SETTINGS.update(mtime=m, by_dataset=out)
+    return out
+
+
+def _table_info(exp):
+    """(colours counted, 'yes'/'no'/'not recorded', warmth) from the lookup table kept with a result."""
+    try:
+        with np.load(exp / 'lookup_table.npz', allow_pickle=False) as d:
+            n = int((d['weights'] > 0).sum())
+            if 'pale_edges' not in d.files:
+                return n, 'not recorded', ''
+            return n, _yn(bool(d['pale_edges'])), (float(d['pale_warmth']) if bool(d['pale_edges']) else '')
+    except (OSError, ValueError, KeyError):
+        return '', '', ''
+
+
+def _blank(v):
+    """A setting for the table: '' when not known."""
+    return '' if v is None else v
 
 
 def _yn(flag):
@@ -177,7 +254,16 @@ def inventory():
                      'analysed (Activation)': _yn(analysed),
                      'slice step': sm.get('slice step', ''), 'grouping': sm.get('grouping', ''),
                      'motor units': sm.get('motor units', ''),
-                     'quality checks': _yn(exp and (exp / 'extras' / 'extras.json').exists())})
+                     'quality checks': _yn(exp and (exp / 'extras' / 'extras.json').exists()),
+                     # how the result was made (run settings; Measure areas again changes the last three)
+                     'focus threshold': _blank(sm.get('run_settings', {}).get('focus_threshold')),
+                     'min chunk (frames)': _blank(sm.get('run_settings', {}).get('min_chunk_frames')),
+                     'mask widening': _blank(sm.get('run_settings', {}).get('mask_widening')),
+                     'border (px)': _blank(sm.get('run_settings', {}).get('border')),
+                     'min territory area (px)': _blank(sm.get('run_settings', {}).get('min_territory_area')),
+                     'colours counted': sm.get('table', ('', '', ''))[0] if method == 'lookup' else '',
+                     'add pale edges': sm.get('table', ('', '', ''))[1] if method == 'lookup' else '',
+                     'pale warmth (b*)': sm.get('table', ('', '', ''))[2] if method == 'lookup' else ''})
     return pd.DataFrame(rows), zarrs, exported, found
 
 

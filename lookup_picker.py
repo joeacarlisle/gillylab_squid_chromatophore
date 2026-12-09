@@ -170,6 +170,7 @@ PALE_NEAR_PX = 7            # within this many pixels of pigment the table alrea
 PALE_FAR_PX = 15            # 'clear background': further than this from any pigment or coloured pixel
 PALE_SHARE = 0.9            # a colour is added only if at least this share of its pixels are such edges
 PALE_FRAMES = 24            # frames sampled across the video
+PALE_STRAY_WARN = 0.5       # warn when the added colours count more than this % of the frame away from all pigment
 
 
 def _warmth(bgr):
@@ -189,11 +190,28 @@ _FRAME_CACHE = {'key': None, 'frames': None}
 _FRAME_LOCK = threading.Lock()
 
 
+def _warm_frames(video):
+    """Read the frames the pale edge search uses into the cache (background thread at Load video), so the search
+    that starts after the first clicks is quick.  Errors are left for the search itself to report."""
+    try:
+        sampled_frames(video)
+    except Exception:
+        pass
+
+
 def sampled_frames(video, n_frames=PALE_FRAMES):
     """[(colour index of every pixel (uint16, as classify uses it), Lab b* warmth (int16)), ...] for n_frames frames
     spread over the video.  Reading them (jumping through the video) is most of a pale-edge search, so the frames of
     the last video searched are kept in memory (about 3 bytes per pixel per frame: ~100 MB for 24 frames of
     1350 x 1076) until another video is searched or the file changes."""
+    with _READ_LOCK:            # one reader at a time: a search started while Load video's read runs waits for it
+        return _sampled_frames(video, n_frames)
+
+
+_READ_LOCK = threading.Lock()
+
+
+def _sampled_frames(video, n_frames):
     p = Path(str(video))
     st = p.stat()
     key = (str(p.resolve()), st.st_mtime_ns, st.st_size, int(n_frames))
@@ -238,10 +256,21 @@ def pale_edge_bins(video, table, n_frames=PALE_FRAMES, min_share=PALE_SHARE, min
     sampled = len(frames)
     cand = np.where((edge > 0) & (flat == 0))[0]
     add = cand[edge[cand] / (edge[cand] + clear[cand]) >= min_share]
+    # stray: pixels the added colours count away from any pigment the table counts (further than PALE_FAR_PX).  The
+    # share test above cannot see a flood: once the warmth is as low as the background's own, little 'clear
+    # background' is left to test against, so it is measured here directly (on FASTEC 000160: 0% at -10, 6% at -12)
+    is_add = np.zeros(4096, bool)
+    is_add[add] = True
+    stray = total = 0
+    for k, _ in frames:
+        counted = flat[k] > 0
+        far = cv2.dilate(counted.astype(np.uint8), far_k) == 0
+        stray += int((is_add[k] & far).sum())
+        total += k.size
     report = {'frames': sampled, 'colours_added': int(len(add)), 'edge_px_gained': int(edge[add].sum()),
               'edge_px_missed': int(edge[cand].sum()), 'background_px': int(clear[add].sum()),
               'background_share_pct': round(100.0 * float(clear[add].sum()) / max(float(clear.sum()), 1.0), 4),
-              'min_warmth': min_warmth}
+              'min_warmth': min_warmth, 'stray_pct': round(100.0 * stray / max(total, 1), 3)}
     return add, report
 
 
@@ -291,9 +320,15 @@ def preview_image(rgb, table, view, clicked_table=None):
     return out
 
 
-def save_table(path, table):
-    """Write a table in the form CHROMAS reads (it loads `weights` and `color_space`)."""
-    np.savez(str(path), weights=table, color_space=np.array('RGB'))
+def save_table(path, table, pale=None):
+    """Write a table in the form CHROMAS reads (it loads `weights` and `color_space`).  pale: (used, warmth, colours)
+    of Add pale edges, kept in the same file (CHROMAS ignores the extra entries) so the table always says how it was
+    made: it is copied to the dataset's export folder after the run and shown in the Datasets table."""
+    extra = {}
+    if pale is not None:
+        used, warmth, n = pale
+        extra = dict(pale_edges=np.array(bool(used)), pale_warmth=np.array(float(warmth)), pale_colours=np.array(int(n)))
+    np.savez(str(path), weights=table, color_space=np.array('RGB'), **extra)
 
 
 # ── the dashboard part ───────────────────────────────────────────────────────────────────────────
@@ -343,10 +378,17 @@ class ColourPicker(param.Parameterized):
         self.run_btn = pn.widgets.Button(name='Use these colours and run CHROMAS', button_type='primary', disabled=True,
                                          width=300, css_classes=['gl-fit-anchor-bottom'])   # on screen with Load video
         # one tick box beside the pictures: ticked = the pale edge colours are found and added (cyan in the preview);
-        # unticked = taken out again.  _pale_quiet: set while the code itself changes the box, so no search starts
-        self.pale_box = pn.widgets.Checkbox(name='Add pale edges (yellow, orange chromatophores)', value=False,
-                                            disabled=True, width=360, margin=(8, 10, 0, 10))
+        # unticked = taken out again.  Ticked by default: the search starts by itself once there is a Background and a
+        # Chromatophore click.  _pale_quiet: set while the code itself changes the box, so no search starts
+        self.pale_box = pn.widgets.Checkbox(name='Add pale edges (yellow, orange chromatophores)', value=True,
+                                            width=360, margin=(8, 10, 0, 10))
         self._pale_quiet = False
+        self._pale_searching = False
+        # how warm (Lab b*) a missed colour must be to count as pale pigment: starts at [chromas] pale_min_warmth;
+        # moving it looks again (on release).  Higher = stricter (less haze), lower = fainter rims (background below ~-5)
+        self.pale_warmth = pn.widgets.FloatSlider(name='Pale edge warmth, Lab b* above (higher = stricter)',
+                                                  start=-20.0, end=20.0, step=0.5, value=pale_min_warmth(),
+                                                  width=SIDE_WIDTH - 60, margin=(0, 10, 0, 30))
         self.pale_note = pn.pane.Markdown('', width=SIDE_WIDTH - 20)
         # replace a dataset of the same name (off by default; unticks itself after each run)
         self.overwrite_box = pn.widgets.Checkbox(name='Overwrite a dataset of the same name (old CHROMAS result goes to '
@@ -363,6 +405,7 @@ class ColourPicker(param.Parameterized):
         self.clear_btn.on_click(self._clear)
         self.run_btn.on_click(self._run)
         self.pale_box.param.watch(self._pale_ticked, 'value')
+        self.pale_warmth.param.watch(self._pale_warmth_moved, 'value_throttled')
         self.view.param.watch(lambda *_: self._touch(), 'value')
         self.list.param.watch(lambda *_: self._touch(), 'selection')     # ticking a row rings that click on the frame
 
@@ -381,8 +424,8 @@ class ColourPicker(param.Parameterized):
                 '4. Move the slider to check other frames before you run: the table is made from the colours, wherever '
                 'they were clicked.\n'
                 '5. Yellow and orange chromatophores spread as thin, pale pigment when they expand, which clicks on '
-                'their centres can miss (their area then stops growing too early). Tick **Add pale edges** beside the '
-                'pictures: it adds those colours and the preview shows them in **cyan**. Check a frame where the '
+                'their centres can miss (their area then stops growing too early). **Add pale edges** beside the '
+                'pictures (ticked by default) adds those colours and the preview shows them in **cyan**. Check a frame where the '
                 'yellow chromatophores are expanded. The run uses exactly the colours the preview shows: pale edges '
                 'are included only while the box is ticked.\n\n'
                 '**Suggest colours settings:** more **Colour groups** finds finer colours; a higher **Background '
@@ -396,7 +439,7 @@ class ColourPicker(param.Parameterized):
             # gl-fit-row / gl-fit-side: the page script sizes the pictures to the row's width less the side column
             pn.Row(self.plot,
                    pn.Column(pn.Spacer(height=SIDE_TOP),           # level with the top of the pictures (under the toolbar)
-                             self.pale_box, self.pale_note, self.stats,
+                             self.pale_box, self.pale_warmth, self.pale_note, self.stats,
                              pn.Row(self.undo_btn, self.remove_btn, self.clear_btn),
                              self.list, self.run_btn, self.overwrite_box, width=SIDE_WIDTH, css_classes=['gl-fit-side']),
                    sizing_mode='stretch_width', css_classes=['gl-fit-row']),
@@ -447,9 +490,15 @@ class ColourPicker(param.Parameterized):
             self.table = with_pale_edges(self.table, active)
         self._pale_note_update()
         self.list.value = self._clicks_df()
-        self.run_btn.disabled = self.table is None
-        self.pale_box.disabled = self.table is None and not self.pale_box.value     # a ticked box can always be unticked
+        self.run_btn.disabled = self.table is None or self._pale_searching
         self._touch()
+        # box ticked (the default) and nothing found yet for these clicks: look now, once the clicks make a table
+        if self.pale_box.value and self.pale_bins is None and not self._pale_searching and self.frame is not None:
+            if self.clicked_table is not None:
+                self._add_pale(None)
+            else:
+                self.pale_note.object = ('*Pale edges are looked for once there is at least one Background and one '
+                                         'Chromatophore click.*')
 
     def _pale_excluded(self):
         """The pale colours your own Background clicks took out (colours in the square around each click)."""
@@ -504,9 +553,15 @@ class ColourPicker(param.Parameterized):
             self._show(f'Could not load the video: {exc}', 'danger')
             return
         self._show('')
-        if self.pale_bins is not None and getattr(self, '_pale_video', None) != self.frame['path']:
-            self.pale_bins, self.pale_note.object, self._pale_report = None, '', ''   # found for another video
-            self._set_pale_box(False)
+        if getattr(self, '_pale_video', None) != self.frame['path']:
+            # pale edges found for another video (or a search for it still running): forget them; a ticked box looks
+            # again for this video once there are clicks
+            self._pale_job = getattr(self, '_pale_job', 0) + 1
+            self._pale_searching = False
+            self.pale_bins, self.pale_note.object, self._pale_report = None, '', ''
+            self._pale_video = self.frame['path']
+            if self.pale_box.value:                             # read the frames the search needs now, while you click
+                threading.Thread(target=_warm_frames, args=(self.frame['path'],), daemon=True).start()
         f = self.frame
         self.slider.disabled = False
         self.slider.end = max(f['duration'] - 1.0 / f['fps'], 0.1)
@@ -716,10 +771,11 @@ class ColourPicker(param.Parameterized):
             self._remove_pale(None)
 
     def _add_pale(self, _):
-        if self.table is None or self.frame is None:
-            self.pale_note.object = '*Click at least one Background and one Chromatophore colour first.*'
-            self._set_pale_box(False)
+        if self.clicked_table is None or self.frame is None:
+            self.pale_note.object = ('*Pale edges are looked for once there is at least one Background and one '
+                                     'Chromatophore click.*')
             return
+        self._pale_searching = True                             # set first: _changed() below must not start another
         self.pale_bins, self._pale_report = None, ''
         self._changed()                                         # the table from the clicks alone
         path, table = self.frame['path'], self.table
@@ -733,10 +789,17 @@ class ColourPicker(param.Parameterized):
             return
         threading.Thread(target=self._pale_search, args=(job, path, table), daemon=True).start()
 
+    def _pale_warmth_moved(self, _):
+        """A new warmth: look again with it (box ticked and clicks there); unticked, it is used when ticked."""
+        if self.pale_box.value and self.clicked_table is not None and self.frame is not None:
+            self._pale_job = getattr(self, '_pale_job', 0) + 1  # a search with the old warmth is ignored when it ends
+            self._pale_searching = False
+            self._add_pale(None)
+
     def _pale_search(self, job, path, table):
         """Background thread: the search, then its result is shown on the server's own thread."""
         try:
-            result = pale_edge_bins(path, table)
+            result = pale_edge_bins(path, table, min_warmth=self.pale_warmth.value)
         except Exception as exc:
             result = exc
         if self._doc is None:
@@ -747,7 +810,7 @@ class ColourPicker(param.Parameterized):
     def _pale_found(self, job, path, result):
         if job != getattr(self, '_pale_job', 0) or not self.pale_box.value:
             return                                              # unticked, or a newer search started, meanwhile
-        self.pale_box.disabled = False
+        self._pale_searching = False
         if isinstance(result, Exception):
             self.pale_note.object = f'Could not look for pale edges: {result}'
             self._set_pale_box(False)
@@ -760,8 +823,12 @@ class ColourPicker(param.Parameterized):
             self._pale_report = ''
             self.pale_note.object = f'No pale edges missing ({rep["frames"]} frames checked).'
             return
-        self._pale_report = (
-            f'**Added {rep["colours_added"]} pale colour{"s" if rep["colours_added"] != 1 else ""}**: '
+        warn = ''
+        if rep['stray_pct'] >= PALE_STRAY_WARN:
+            warn = (f'⚠️ **Background is coming in:** these colours also count {rep["stray_pct"]:.1f}% of the frame away '
+                    'from any chromatophore. Raise the warmth until this warning goes. ')
+        self._pale_report = warn + (
+            f'**Added {rep["colours_added"]} pale colour{"s" if rep["colours_added"] != 1 else ""}** (b\\* above {rep["min_warmth"]:g}): '
             f'{rep["edge_px_gained"]:,} pale-edge pixels ({100 * rep["edge_px_gained"] / max(rep["edge_px_missed"], 1):.0f}% '
             f'of those missed), {rep["background_share_pct"]:g}% of clear background. Cyan in the preview; the run uses them. '
             'Click **Background** on a cyan spot that is not pigment to leave its colours out.')
@@ -769,7 +836,7 @@ class ColourPicker(param.Parameterized):
 
     def _remove_pale(self, _):
         self._pale_job = getattr(self, '_pale_job', 0) + 1     # a search still running is ignored when it ends
-        self.pale_box.disabled = False
+        self._pale_searching = False
         self.pale_bins, self.pale_note.object, self._pale_report = None, '', ''
         self._changed()
 
@@ -823,7 +890,7 @@ class ColourPicker(param.Parameterized):
             replaced = (f' The old "{dataset}" was taken out of the dashboard and its CHROMAS result moved to the trash '
                         '(Datasets table: Restore CHROMAS result brings it back).')
         final = out / f'{name or video.stem}.lookup_table.npz'      # named after the dataset, so another run's table is not replaced
-        save_table(final, self.table)
+        save_table(final, self.table, pale=(n_pale > 0, self.pale_warmth.value, n_pale))
         error = self.on_run(final)
         if error:
             self._show(error + replaced, 'warning')

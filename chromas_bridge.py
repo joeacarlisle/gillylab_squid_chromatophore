@@ -1131,8 +1131,26 @@ def rerun_areas(zarr_path, dataset_id, min_area=200, border=40, log=print, dilat
     except Exception:
         pass
     done = import_dataset(zarr_path, dataset_id, method=method, log=log)
-    update_run_info(dataset_id, areas_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'))
+    path = EXPORT_DIR / dataset_id / 'run_info.json'
+    try:
+        rs = json.loads(path.read_text(encoding='utf-8')).get('run_settings', {}) if path.is_file() else {}
+    except (OSError, ValueError):
+        rs = {}
+    rs.update(mask_widening=int(dilation), border=int(border), min_territory_area=int(min_area))
+    update_run_info(dataset_id, areas_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'), run_settings=rs)
     return done
+
+
+def run_settings(focus_threshold=None, min_chunk_frames=None, area=None):
+    """The settings a `chromas run` gets (as run_pipeline fills them in), recorded with the result (run_info.json) for
+    the Datasets table."""
+    st = settings()
+    out = {'focus_threshold': float(focus_threshold if focus_threshold is not None else st['focus_threshold']),
+           'min_chunk_frames': int(min_chunk_frames if min_chunk_frames is not None else st['min_chunk_frames'])}
+    for k in AREA_FLAGS:
+        v = (area or {}).get(k)
+        out[k] = int(v if v is not None else st['area'][k])
+    return out
 
 
 def run_and_import(video, name=None, method=None, focus_threshold=None, gpu=False, weights=None, log=print,
@@ -1142,7 +1160,8 @@ def run_and_import(video, name=None, method=None, focus_threshold=None, gpu=Fals
     zarr_path, dataset_id, video, used_table = run_pipeline(video, name, method, focus_threshold, gpu, weights, log,
                                                             new_lookup, min_chunk_frames, area)
     done = import_dataset(zarr_path, dataset_id, video_path=video, method=method or st['method'], log=log)
-    update_run_info(dataset_id, areas_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'))
+    update_run_info(dataset_id, areas_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                    run_settings=run_settings(focus_threshold, min_chunk_frames, area))
     note = keep_small_dataset(zarr_path)
     if note:
         update_run_info(dataset_id, segmentation_postprocess=note)
