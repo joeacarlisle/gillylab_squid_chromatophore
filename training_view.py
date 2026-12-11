@@ -100,6 +100,7 @@ def _pic(data, caption, width):
     return pn.Column(pn.pane.JPG(data, width=width), pn.pane.Markdown(caption, width=width, margin=(0, 5)), width=width)
 
 
+SCRUB_WIDTH = 720                    # px: the frame shown under the slider in section 1
 _VIDEO_INFO = {}
 
 
@@ -198,6 +199,14 @@ class TrainingTab:
         self.n_in = pn.widgets.Select(name='Frames', options=[1, 2, 3, 4, 5, 6, 8, 10, 15, 20], value=5, width=90)
         self.times_in = pn.widgets.TextInput(name='Seconds', placeholder='e.g. 0 3 4.5 10', width=180, visible=False)
         self.frames_btn = pn.widgets.Button(name='Save these frames', button_type='primary', width=160)
+        # look through the video frame by frame and add exactly the frame you want
+        self.scrub = pn.widgets.IntSlider(name='Frame', start=0, end=1, value=0, width=720)
+        self.scrub_back = pn.widgets.Button(name='\u25c0 1', width=60)
+        self.scrub_fwd = pn.widgets.Button(name='1 \u25b6', width=60)
+        self.add_btn = pn.widgets.Button(name='Add this frame to the set', button_type='primary', width=200)
+        self.scrub_text = pn.pane.Markdown('', sizing_mode='stretch_width')
+        self.scrub_pic = pn.pane.JPG(None, width=SCRUB_WIDTH)
+        self._scrub = {'cap': None, 'path': None, 'lock': threading.Lock()}
         # 3
         self.lookup_in = pn.widgets.Select(name='Lookup table for the drafts', options={}, width=340)
         self.draft_btn = pn.widgets.Button(name='Make drafts', button_type='primary', width=140)
@@ -311,6 +320,11 @@ class TrainingTab:
         for w in (self.how_in, self.n_in, self.times_in, self.target, self.train_set, self.test_set):
             w.param.watch(lambda *_: (self._show_video(), self._clear_preview()), 'value')
         self.preview_btn.on_click(lambda _: self._start('Show the frames', self._preview_frames))
+        self.video_in.param.watch(lambda *_: self._scrub_video(), 'value')
+        self.scrub.param.watch(lambda *_: self._scrub_show(), 'value_throttled')
+        self.scrub_back.on_click(lambda _: self._scrub_step(-1))
+        self.scrub_fwd.on_click(lambda _: self._scrub_step(1))
+        self.add_btn.on_click(lambda _: self._start('Add a frame', self._add_frame))
         self.frame_sel.param.watch(lambda *_: self._show_frame(), 'value')
         self.prev_btn.on_click(lambda _: self._step_frame(-1))
         self.next_btn.on_click(lambda _: self._step_frame(1))
@@ -380,14 +394,20 @@ class TrainingTab:
                     'from several videos and animals are best.', sizing_mode='stretch_width'),
                 pn.Row(self.video_in, self.how_in, self.n_in, self.times_in, b(self.preview_btn), b(self.frames_btn)),
                 self.video_text, self.preview_view,
+                pn.pane.Markdown('**Or pick one frame yourself:** drag the slider (or step with \u25c0 1 / 1 \u25b6) to the '
+                                 'moment you want, then **Add this frame to the set**.', sizing_mode='stretch_width'),
+                pn.Row(b(self.scrub_back), self.scrub, b(self.scrub_fwd), b(self.add_btn)),
+                self.scrub_text, self.scrub_pic,
                 pn.pane.Markdown('**Frames in this set** (press *Look* to see one below, in section 2; tick *remove* '
                                  'and press **Remove the ticked frames** to delete frames you do not need)'),
                 self.gallery, pn.Row(self.remove_btn), sizing_mode='stretch_width')),
             ('2. Paint the chromatophores', pn.Column(
                 pn.pane.Markdown(
                     'The model learns exactly what you paint. **Drafts** (optional, saves most of the work): a lookup '
-                    'table\'s guess for every frame that has no paint yet, which you then correct. The colour picker in '
-                    'the Datasets tab saves a table for each video it runs.', sizing_mode='stretch_width'),
+                    'table\'s guess for every frame that has no paint yet, with the **Edge fit** (rims out to the halfway '
+                    'point, holes inside chromatophores filled), which you then correct: erase the electrode and any '
+                    'halo, fill chromatophores the colours missed. The forest can only be as accurate as this paint. '
+                    'The colour picker in the Datasets tab saves a table for each video it runs.', sizing_mode='stretch_width'),
                 pn.Row(self.lookup_in, b(self.draft_btn)),
                 pn.Row(self.prev_btn, self.frame_sel, self.next_btn, align='end'),
                 self.frame_view,
@@ -508,6 +528,7 @@ class TrainingTab:
         self._show_set()
         self._show_command()
         self._show_video()
+        self._scrub_video()                 # the frame slider: this video's frames, and whether the frame shown is in the set
         self._render_preview()
 
     def _show_set(self):
@@ -772,6 +793,68 @@ class TrainingTab:
             + ('' if min(info['w'], info['h']) >= ct.MIN_SIDE else
                f' **Too small:** CHROMAS needs at least {ct.MIN_SIDE} px on each side.'))
 
+    # ── pick one frame with the slider ─────────────────────────────────────────────
+    def _scrub_video(self):
+        """A new video: the slider spans its frames (keeping the position when it fits) and the frame is shown."""
+        v = self.video_in.value
+        info = video_info(v) if v else None
+        if not info:
+            self.scrub.disabled = self.add_btn.disabled = True
+            self.scrub_pic.object, self.scrub_text.object = None, ''
+            return
+        last = max(info['frames'] - 1, 1)
+        self.scrub.disabled = self.add_btn.disabled = False
+        self.scrub.end = last
+        if self.scrub.value > last:
+            self.scrub.value = 0
+        self._scrub_show()
+
+    def _scrub_step(self, k):
+        self.scrub.value = min(max(self.scrub.value + k, self.scrub.start), self.scrub.end)
+        self._scrub_show()
+
+    def _scrub_frame(self, v, i):
+        """Frame i of video v (BGR), read from a capture kept open while the same video is shown."""
+        s = self._scrub
+        with s['lock']:
+            if s['path'] != v:
+                if s['cap'] is not None:
+                    s['cap'].release()
+                s['cap'], s['path'], s['last'] = cv2.VideoCapture(str(v)), v, None
+            if s.get('last') is None or int(i) != s['last'] + 1:    # the next frame is read on, without a jump
+                s['cap'].set(cv2.CAP_PROP_POS_FRAMES, int(i))
+            ok, frame = s['cap'].read()
+            s['last'] = int(i) if ok else None
+        return frame if ok else None
+
+    def _scrub_show(self):
+        v = self.video_in.value
+        info = video_info(v) if v else None
+        if not info:
+            return
+        i = int(self.scrub.value)
+        frame = self._scrub_frame(v, i)
+        if frame is None:
+            self.scrub_text.object = f'*Frame {i} could not be read.*'
+            return
+        self.scrub_pic.object = _jpg(frame, SCRUB_WIDTH)
+        name = f'{Path(v).stem}_f{i:05d}.png'
+        there = (self._dir() / 'images' / name).exists()
+        self.scrub_text.object = (f'**Frame {i}** of {info["frames"]}, {i / info["fps"]:.2f} s'
+                                  + (f' (already in the {self.target.value.lower()})' if there else
+                                     f' (saved as `{name}`)'))
+
+    def _add_frame(self):
+        v = self.video_in.value
+        if not v:
+            raise RuntimeError('choose a video first.')
+        i = int(self.scrub.value)
+        d = self._dir()
+        if (d / 'images' / f'{Path(v).stem}_f{i:05d}.png').exists():
+            return f'Frame {i} is already in {d.name}.'
+        ct.export_frames(v, d, frames=[i])
+        return f'Done: frame {i} added to {d / "images"}. Next: paint it (section 2).'
+
     def _times(self, quiet=False):
         if self.how_in.value != 'At these seconds':
             return None
@@ -958,7 +1041,7 @@ class TrainingTab:
         self.status.visible = bool(msg)
         self.status.object = msg
         self.status.alert_type = 'info' if running else ('danger' if msg.startswith('Failed') else 'success')
-        busy = (self.frames_btn, self.draft_btn, self.masks_btn, self.crops_btn, self.rf_btn, self.nn_btn,
+        busy = (self.frames_btn, self.add_btn, self.draft_btn, self.masks_btn, self.crops_btn, self.rf_btn, self.nn_btn,
                 self.score_btn, self.preview_btn, self.back_btn)
         for b in busy:
             b.disabled = running or bool(self.problems and b in (self.rf_btn, self.nn_btn, self.score_btn))

@@ -182,15 +182,47 @@ def _settings_from_log():
 
 
 def _table_info(exp):
-    """(colours counted, 'yes'/'no'/'not recorded', warmth) from the lookup table kept with a result."""
+    """(colours counted, Yellow edges setting, warmth of the pale colours) from the lookup table kept with a result.
+    Tables from before Yellow edges (9 Dec 2026) say only whether pale colours were added."""
     try:
         with np.load(exp / 'lookup_table.npz', allow_pickle=False) as d:
             n = int((d['weights'] > 0).sum())
+            pale = 'pale_edges' in d.files and bool(d['pale_edges'])
+            warmth = float(d['pale_warmth']) if pale else ''
+            steps = round(float(d['weights'].size) ** (1 / 3))
+            if 'edge_fit' in d.files:
+                s = str(d['edge_fit'])
+                if s == 'On' and 'edge_point' in d.files:
+                    s += f' ({round(100 * float(d["edge_point"]))}%)'
+                return n, f'Edge fit {s}, {steps} steps', warmth
+            if 'yellow_edges' in d.files:
+                s = str(d['yellow_edges'])
+                if s != 'Off' and 'edge_point' in d.files:
+                    s += f' ({round(100 * float(d["edge_point"]))}%)'
+                return n, f'Yellow edges {s}', warmth
             if 'pale_edges' not in d.files:
                 return n, 'not recorded', ''
-            return n, _yn(bool(d['pale_edges'])), (float(d['pale_warmth']) if bool(d['pale_edges']) else '')
+            return n, ('pale colours only' if pale else 'Off'), warmth
     except (OSError, ValueError, KeyError):
         return '', '', ''
+
+
+def _scale_and_roi(dataset):
+    """The last columns of the table: pixels per mm of the dataset's recording (params_store, the one value per
+    original video), and the ROI: the crop of the copy
+    CHROMAS ran on, from its Video-tab record, as x_y_width_height in the original's pixels ('full frame' for an
+    uncropped copy, '' when the video has no Video-tab record)."""
+    try:
+        ppm = float(ps.px_per_mm(dataset)[0] or 0)
+    except Exception:
+        ppm = 0.0
+    try:
+        rec = ps.recording_of(dataset) or {}
+    except Exception:
+        rec = {}
+    crop = rec.get('copy_crop')
+    roi = '' if crop is None else ('full frame' if crop == 'none' else '_'.join(str(crop).split()))
+    return {'px/mm': round(ppm, 4) if ppm else '', 'ROI': roi}
 
 
 def _blank(v):
@@ -262,8 +294,9 @@ def inventory():
                      'border (px)': _blank(sm.get('run_settings', {}).get('border')),
                      'min territory area (px)': _blank(sm.get('run_settings', {}).get('min_territory_area')),
                      'colours counted': sm.get('table', ('', '', ''))[0] if method == 'lookup' else '',
-                     'add pale edges': sm.get('table', ('', '', ''))[1] if method == 'lookup' else '',
-                     'pale warmth (b*)': sm.get('table', ('', '', ''))[2] if method == 'lookup' else ''})
+                     'edge fit': sm.get('table', ('', '', ''))[1] if method == 'lookup' else '',
+                     'pale warmth (b*)': sm.get('table', ('', '', ''))[2] if method == 'lookup' else '',
+                     **_scale_and_roi(n)})
     return pd.DataFrame(rows), zarrs, exported, found
 
 
@@ -426,7 +459,10 @@ def datasets_panel(dataset_sel=None):
                                  if hidden else 'Also show datasets not in the dashboard (none now)')
             if not show_removed.value:
                 df = df[df['_loaded']]
-            df = df.drop(columns=['_loaded']).reset_index(drop=True)
+            df = df.drop(columns=['_loaded'])
+            # newest import first ('YYYY-MM-DD HH:MM' text sorts as time; datasets never imported, '', go last);
+            # the same name order breaks ties.  A click on a column header still sorts by that column.
+            df = df.sort_values(['imported (UTC)', 'dataset'], ascending=[False, True], kind='stable').reset_index(drop=True)
         table.value = df
         table.selection = []
         _show_chunks()

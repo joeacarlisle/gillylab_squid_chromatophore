@@ -266,6 +266,11 @@ def run_form():
     else:
         _RUN_FORMS[pn.state.curdoc] = (method_in, weights_in)
     run_btn = pn.widgets.Button(name='Run CHROMAS', button_type='primary', disabled=bool(problems))
+    # replace a dataset of the same name, as the colour picker's box under its run button does (off by default;
+    # unticks itself after each run): the dashboard copy is removed and the CHROMAS result goes to the trash, so
+    # Restore CHROMAS result brings it back
+    overwrite_box = pn.widgets.Checkbox(name='Overwrite a dataset of the same name (old CHROMAS result goes to the '
+                                        'trash)', value=False, width=540)
     status = pn.pane.Alert('', alert_type='info', visible=False, sizing_mode='stretch_width')
     # a busy bar, a clock and a Stop button next to Run CHROMAS, like the ones under the extra CHROMAS results
     job_bar = pn.indicators.Progress(name='job', active=False, value=None, bar_color='primary', visible=False,
@@ -344,7 +349,52 @@ def run_form():
                              weights, new_lookup, name_in.value.strip(), int(minchunk_in.value or 100),
                              {k: int(w.value) for k, w in AREA_IN.items()})).start()   # the area settings shown
 
-    run_btn.on_click(_start)
+    def _run_1b(event):
+        """Run CHROMAS in card 1b; with Overwrite ticked, a dataset of the same name is removed first (dashboard copy;
+        CHROMAS result to the trash)."""
+        if _job['running']:
+            return
+        if not overwrite_box.value:
+            _start(event)
+            return
+        overwrite_box.value = False                 # one run only: never carried over to the next
+        _place_progress('1b')
+        ok, replaced = _replace_existing()
+        if not ok:
+            return
+        _start(event)
+        _note_replaced(replaced)
+
+    def _replace_existing():
+        """(ok, name replaced or ''): take a dataset of the run's name out of the dashboard and move its CHROMAS result
+        to the trash (Restore CHROMAS result brings it back).  ok False (with the reason shown) when that failed."""
+        try:
+            name = name_in.value.strip() or cb.find_video(video_in.value.strip()).stem
+        except Exception as exc:
+            with _job_lock:
+                _job['status'] = f'Failed: {exc}'
+            _poll()
+            return False, ''
+        if not cb.dataset_in_use(name):
+            return True, ''
+        try:
+            cb.remove_dataset(name, also_lookup=False, log=lambda *_: None)
+            if cb.locate_results().get(name, {}).get('where') in ('here', 'archived'):
+                cb.trash_result(name, log=lambda *_: None)
+        except Exception as exc:
+            with _job_lock:
+                _job['status'] = f'Failed: could not overwrite "{name}": {exc}'
+            _poll()
+            return False, ''
+        return True, name
+
+    def _note_replaced(replaced):
+        if replaced:
+            with _job_lock:
+                _job['log'].append(f'The old "{replaced}" was taken out of the dashboard and its CHROMAS result moved '
+                                   'to the trash (Datasets table: Restore CHROMAS result brings it back).')
+
+    run_btn.on_click(_run_1b)
 
     def _stop(_):
         with _job_lock:
@@ -367,7 +417,17 @@ def run_form():
         weights_in.value = ''
         return None
 
-    picker = lp.ColourPicker(video_in, on_run=_run_with_table, name_in=name_in)
+    def _fill_run_settings(rs):
+        """Card 1's run settings from a saved colour table's run (the colour picker's drop-down)."""
+        if rs.get('focus_threshold') is not None:
+            focus_in.value = float(rs['focus_threshold'])
+        if rs.get('min_chunk_frames') is not None:
+            minchunk_in.value = int(rs['min_chunk_frames'])
+        for k, w in AREA_IN.items():
+            if rs.get(k) is not None:
+                w.value = int(rs[k])
+
+    picker = lp.ColourPicker(video_in, on_run=_run_with_table, name_in=name_in, on_settings=_fill_run_settings)
     # 1a: the new method (colours chosen in the dashboard, with a preview); 1b: the original (CHROMAS's own window)
     picker_card = sc.card('1a', 'Run CHROMAS on a video',
                           'Choose the lookup colours here on any frame, with a live preview, then press **Use these '
@@ -381,11 +441,11 @@ def run_form():
         'does: it opens this window every time (a table saved earlier is not reused), and CHROMAS saves the clicked table '
         'as lookup_table.npz in its output folder (replaced by the next run) and inside the dataset; this project keeps a '
         'copy with the dataset\'s export (processed/chromas_export/<name>/lookup_table.npz). A run '
-        'never replaces an existing dataset: if the name is taken, it stops before the window opens and suggests a free '
-        'name. **Neuralnet** and **randomforest** runs start here too (they need no colours; give the model file above '
+        'never replaces an existing dataset unless **Overwrite a dataset of the same name** is ticked: if the name is '
+        'taken, it stops before the window opens and suggests a free name. **Neuralnet** and **randomforest** runs start here too (they need no colours; give the model file above '
         'the button).')
     window_card = sc.card('1b', 'Run CHROMAS', 'Same as running `chromas run` yourself: CHROMAS opens its own '
-                          'clicking window for lookup.', window_note, pn.Row(weights_in), pn.Row(run_btn), run_slots['1b'],
+                          'clicking window for lookup.', window_note, pn.Row(weights_in), pn.Row(run_btn), overwrite_box, run_slots['1b'],
                           kind='plain', nested=True, collapsed=True,
                           tag=('original method', '#F1EFE8', '#444441'))
 

@@ -48,6 +48,10 @@ EXPORT_SCRIPT = BASE_DIR / 'chromas_export.py'
 # one that keeps small chromatophores (rf_keep_small.py).  CHROMAS's files are not changed.
 RF_KEEP_SMALL = 'randomforest-keep-small'
 KEEP_SMALL_SCRIPT = BASE_DIR / 'rf_keep_small.py'
+# Edge fit and finer colour tables (yellow_edges.py), also a SQUID-PROJECT MODIFICATION: a lookup run whose table has
+# the edge fit on, or is not 16 steps per channel (the colour picker makes 32), is the same `chromas run`, started
+# through yellow_edges.py in the CHROMAS Python, which replaces only the lookup step.  CHROMAS's files are not changed.
+YELLOW_EDGES_SCRIPT = BASE_DIR / 'yellow_edges.py'
 METHODS = ['lookup', 'neuralnet', 'randomforest', RF_KEEP_SMALL]
 METHOD_LABELS = {'lookup': 'lookup', 'neuralnet': 'neuralnet', 'randomforest': 'randomforest (CHROMAS clean-up)',
                  RF_KEEP_SMALL: 'randomforest, keep small chromatophores (squid modification)'}
@@ -135,10 +139,10 @@ def settings():
             'method': cfg.get('method', 'lookup'), 'focus_threshold': float(cfg.get('focus_threshold', 0.01)),
             'min_chunk_frames': int(cfg.get('min_chunk_frames', 100)),
             'n_workers': int(cfg.get('n_workers', 2)),
-            'pale_min_warmth': float(cfg.get('pale_min_warmth', -2)),     # Add pale edges (lookup_picker.pale_edge_bins)
+            'pale_margin': float(cfg.get('pale_margin', 8)),     # Yellow edges Strong: pale colours this much warmer than the skin
             'min_registration_points': int(cfg.get('min_registration_points', 40)),
             # the area step (project defaults; a video's saved values win): see config.defaults.toml
-            'area': {'min_territory_area': int(cfg.get('min_territory_area', 200)), 'border': int(cfg.get('border', 0)),
+            'area': {'min_territory_area': int(cfg.get('min_territory_area', 1000)), 'border': int(cfg.get('border', 0)),
                      'mask_widening': int(cfg.get('mask_widening', 60))}}
 
 
@@ -372,7 +376,8 @@ def saved_lookup_table(dataset_id, st=None):
 
 def lookup_coverage(table, video, frame=None):
     """Percent of the video's first frame (or of the given frame) that a CHROMAS lookup table labels as chromatophore (labels above 0), the
-    way CHROMAS applies it (RGB divided by 16 indexes the table), or None if it cannot be computed."""
+    way the run applies it (16 steps: RGB divided by 16 indexes the table, as CHROMAS does; 32 steps: divided by 8),
+    or None if it cannot be computed."""
     try:
         import cv2
         import numpy as np
@@ -385,8 +390,8 @@ def lookup_coverage(table, video, frame=None):
         cap.release()
         if not ok:
             return None
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB) >> 4
-        return 100.0 * float((w[rgb[..., 0], rgb[..., 1], rgb[..., 2]] > 0).mean())
+        import yellow_edges as ye
+        return 100.0 * float((ye.apply_table(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), w) > 0).mean())
     except Exception:
         return None
 
@@ -437,7 +442,8 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
     if used:                        # checked before CHROMAS starts (and before its clicking window opens)
         raise RuntimeError(f'A dataset named "{dataset_id}" already exists ({"; ".join(used)}). This run would replace '
                            f'it, so it was not started. Type a new name in the Dataset name box, for example '
-                           f'"{free_dataset_name(dataset_id, st)}", or delete the old dataset in the Datasets table first.')
+                           f'"{free_dataset_name(dataset_id, st)}", tick Overwrite a dataset of the same name under the '
+                           'run button, or delete the old dataset in the Datasets table first.')
     weights_file = None
     if method == 'neuralnet':
         # The chromas package ships without trained weights (its default path points to a file that is not installed).
@@ -477,7 +483,13 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
     # `--force-overwrite` swallows the next argument and fails with exit code 2: they need `true`.
     # randomforest-keep-small: the same `chromas run`, started through rf_keep_small.py in the CHROMAS Python, which
     # swaps only the clean-up after the forest (a squid-project modification; see that file)
-    start = ([st['python_exe'], KEEP_SMALL_SCRIPT] if method == RF_KEEP_SMALL else [st['chromas_exe']])
+    fit = None                                  # (mode, edge point, steps) when the run goes through yellow_edges.py
+    if method == 'lookup' and weights_file is not None:
+        import yellow_edges as ye
+        if ye.needs_runner(weights_file):
+            fit = ye.table_settings(weights_file)
+    start = ([st['python_exe'], KEEP_SMALL_SCRIPT] if method == RF_KEEP_SMALL else
+             [st['python_exe'], YELLOW_EDGES_SCRIPT] if fit else [st['chromas_exe']])
     cmd = start + ['run', video, '--output-name', zarr_path, '--force-overwrite', 'true',
            '--method', 'randomforest' if method == RF_KEEP_SMALL else method,
            '--focus-threshold', focus_threshold if focus_threshold is not None else st['focus_threshold'],
@@ -499,6 +511,8 @@ def run_pipeline(video, name=None, method=None, focus_threshold=None, gpu=False,
         log('NOTE: randomforest, keep small chromatophores is a squid-project MODIFICATION of CHROMAS: CHROMAS runs as '
             'usual, but after the forest, regions under 4 px are removed and holes under 20 px filled instead of '
             "CHROMAS's clean-up (erosion x2, dilation x2, closing), which erases chromatophores narrower than about 5 px.")
+    if fit:
+        log('NOTE: (saved with the colour table) ' + ye.description(fit[1], fit[0], fit[2]) + ' (yellow_edges.py).')
     clicked = method == 'lookup' and weights_file is None
     table = st['output_dir'] / 'lookup_table.npz'           # where CHROMAS saves the clicked table
     started = datetime.now().timestamp()
@@ -1097,7 +1111,7 @@ def import_dataset(zarr_path, dataset_id=None, video_path=None, method=None, log
     """Export a finished CHROMAS dataset and load it into DuckDB."""
     zarr_path = Path(zarr_path)
     dataset_id = dataset_id or zarr_path.stem
-    if keep_small_dataset(zarr_path) and method in (None, 'randomforest'):
+    if 'randomforest' in keep_small_dataset(zarr_path) and method in (None, 'randomforest'):
         method = RF_KEEP_SMALL                  # made with rf_keep_small.py: record the modification, whoever imports it
     out = export_dataset(zarr_path, dataset_id, log)
     n = load_into_duckdb(dataset_id, out, video_path=video_path, zarr_path=zarr_path, method=method)
@@ -1339,6 +1353,10 @@ def pale_table_for_dataset(dataset_id, log=print):
     with np.load(src, allow_pickle=False) as d:
         table = d['weights']
     log(f'Looking through {video.name} for pale chromatophore edges that the table of {dataset_id} misses...')
+    import yellow_edges as ye
+    if ye.table_steps(table) != 16:
+        raise RuntimeError(f'{dataset_id} was made with a {ye.table_steps(table)}-step colour table; the pale colour '
+                           'search works on 16-step tables only (finer tables and the edge fit already count pale rims)')
     bins, rep = lp.pale_edge_bins(video, table)
     out = settings()['output_dir'] / f'{dataset_id}_pale.lookup_table.npz'
     lp.save_table(out, lp.with_pale_edges(table, bins))

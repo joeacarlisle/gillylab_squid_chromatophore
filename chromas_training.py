@@ -6,10 +6,12 @@ Runs in this project's environment.  Three steps (see docs/TRAINING_THE_NETWORK.
         Export frames as PNG into OUT_DIR/images/ (spread over the video, or at the given times in seconds).
         Each file is named <video>_f<frame>.png.
 
-    python chromas_training.py draft OUT_DIR --lookup path/to/lookup_table.npz
-        Optional head start: write a draft paint layer for every image into OUT_DIR/painted/, made with a CHROMAS
-        lookup table (red = chromatophore, transparent = background).  Correcting a draft is much faster than
-        painting from nothing; correct it by hand before the next step.
+    python chromas_training.py draft OUT_DIR --lookup path/to/lookup_table.npz [--no-edge-fit]
+        Optional head start: write a draft paint layer for every image into OUT_DIR/painted/, made with a lookup table
+        (16 or 32 steps; red = chromatophore, transparent = background) and the Edge fit (yellow_edges.extend: every
+        chromatophore grown to the halfway point against the skin around it, enclosed holes filled; the table's own
+        edge point if it has one, else 50%).  Correcting a draft is much faster than painting from nothing; correct
+        it by hand before the next step (the electrode, halos, chromatophores the colours missed).
 
     python chromas_training.py masks OUT_DIR
         Convert painted masks in OUT_DIR/painted/ into the format CHROMAS trains on, in OUT_DIR/masks/:
@@ -33,6 +35,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import yellow_edges as ye
 
 MIN_SIDE = 512                      # CHROMAS training windows are 512 x 512
 
@@ -45,7 +48,9 @@ def frame_indices(fps, total, n=10, times=None):
     return sorted({int(round(x)) for x in np.linspace(0, total - 1, n + 2)[1:-1]})
 
 
-def export_frames(video, out_dir, n=10, times=None):
+def export_frames(video, out_dir, n=10, times=None, frames=None):
+    """Save frames of a video as PNG in out_dir/images/: the given frame numbers, else at the given times (seconds),
+    else n spread over the video."""
     video, out = Path(video), Path(out_dir) / 'images'
     out.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(str(video))
@@ -53,7 +58,7 @@ def export_frames(video, out_dir, n=10, times=None):
         raise SystemExit(f'Cannot open {video}')
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    idx = frame_indices(fps, total, n, times)
+    idx = (sorted({min(total - 1, max(0, int(f))) for f in frames}) if frames else frame_indices(fps, total, n, times))
     written = []
     for i in idx:
         cap.set(cv2.CAP_PROP_POS_FRAMES, i)
@@ -73,24 +78,32 @@ def export_frames(video, out_dir, n=10, times=None):
     return written
 
 
-def draft_masks(out_dir, lookup):
-    """Draft paint layers from a CHROMAS lookup table (same rule as CHROMAS: label > 0 = chromatophore)."""
+def draft_masks(out_dir, lookup, edge_fit=True):
+    """Draft paint layers from a lookup table (label > 0 = chromatophore, as CHROMAS applies it), with the Edge fit
+    unless edge_fit is False, so a draft has the rims and filled holes that the run with that table would have.  The
+    edge point is the table's own (saved by the colour picker), else 50%; a table saved with the earlier Yellow edges
+    fits yellow/orange chromatophores only, as its run does."""
     out_dir = Path(out_dir)
     images, painted = out_dir / 'images', out_dir / 'painted'
     painted.mkdir(exist_ok=True)
     table = np.load(lookup, allow_pickle=True)['weights'].flatten()
+    mode, point, _ = ye.table_settings(lookup)
     for p in sorted(images.glob('*.png')):
         target = painted / p.name
         if target.exists():
             print(f'{p.name}: already has a paint layer, left as it is')
             continue
         rgb = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB)
-        q = (rgb >> 4).astype(np.uint16)                      # CHROMAS quantises each channel to 16 levels
-        on = table[q[..., 0] << 8 | q[..., 1] << 4 | q[..., 2]] > 0
+        on = ye.apply_table(rgb, table) > 0                   # 16 steps per channel as CHROMAS does, or 32 (picker)
+        fitted = ''
+        if edge_fit:
+            add, n = ye.extend(rgb, on, point, warm_only=mode == 'yellow')
+            on |= add
+            fitted = f', edge fit +{int(add.sum()):,} px on {n} chromatophores'
         layer = np.zeros((*on.shape, 4), np.uint8)
         layer[on] = (0, 0, 255, 255)                          # red, opaque (BGRA)
         cv2.imwrite(str(target), layer)
-        print(f'{p.name}: draft {100 * on.mean():.1f} % chromatophore -> {target}')
+        print(f'{p.name}: draft {100 * on.mean():.1f} % chromatophore{fitted} -> {target}')
     print('Open each image with its draft as a layer, correct the draft (erase debris and the electrode, fill missed '
           'chromatophores), and export the layer over the draft. Then run the masks step.')
 
@@ -261,6 +274,7 @@ def main(argv=None):
     d = sub.add_parser('draft', help='draft paint layers from a lookup table, to correct by hand')
     d.add_argument('out_dir')
     d.add_argument('--lookup', required=True, help='lookup_table.npz')
+    d.add_argument('--no-edge-fit', action='store_true', help='the colours alone, without the Edge fit')
     m = sub.add_parser('masks', help='convert painted masks to 0/1 masks')
     m.add_argument('out_dir')
     k = sub.add_parser('crops', help='cut small crops of images and masks, to train a random forest on')
@@ -273,7 +287,7 @@ def main(argv=None):
     if a.cmd == 'frames':
         export_frames(a.video, a.out_dir, a.n, a.times)
     elif a.cmd == 'draft':
-        draft_masks(a.out_dir, a.lookup)
+        draft_masks(a.out_dir, a.lookup, edge_fit=not a.no_edge_fit)
     elif a.cmd == 'masks':
         convert_masks(a.out_dir)
     elif a.cmd == 'crops':

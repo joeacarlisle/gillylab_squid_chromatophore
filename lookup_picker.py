@@ -18,7 +18,9 @@ pale_edge_bins() / with_pale_edges() add the pale edge of yellow and orange chro
 clicks on their deeper-coloured centres misses (the measured area then stops growing while the chromatophore keeps
 spreading, as thin pale pigment).
 """
+import json
 import threading
+from datetime import datetime
 from pathlib import Path
 from functools import partial
 
@@ -30,6 +32,7 @@ import panel as pn
 import param
 
 import chromas_bridge as cb
+import yellow_edges as ye
 import plot_tools
 
 hv.extension('bokeh')            # also loaded by the dashboard; repeating it is harmless
@@ -100,17 +103,22 @@ def _lab(rgb):
     return cv2.cvtColor(arr.astype(np.float32) / 255.0, cv2.COLOR_RGB2Lab).reshape(-1, 3)
 
 
-def build_table(background, chromatophore):
-    """16x16x16 uint8 lookup table: 0 where a colour is closest to a Background click, 1 where closest to a
-    Chromatophore click (closest = smallest distance in Lab).  Needs at least one of each."""
+def build_table(background, chromatophore, steps=ye.STEPS):
+    """steps x steps x steps uint8 lookup table (32 by default; CHROMAS's own is 16): 0 where a colour is closest to a
+    Background click, 1 where closest to a Chromatophore click (closest = smallest distance in Lab).  Needs at least
+    one of each.  32 steps: at 16 the pale rim of a very pale yellow shares its colour step with skin (38% of it on
+    FASTEC 000160), so no clicks could separate them; a 32-step table runs through yellow_edges.py."""
     if not background or not chromatophore:
         raise ValueError('Click at least one background and one chromatophore.')
     centres = _lab(list(background) + list(chromatophore))
     is_background = np.array([True] * len(background) + [False] * len(chromatophore))
-    g = (np.arange(16) * 16 + 8).astype(np.uint8)               # the middle of each of the 16 colour steps
+    size = 256 // steps
+    g = (np.arange(steps) * size + size // 2).astype(np.uint8)  # the middle of each colour step
     bins = _lab(np.stack(np.meshgrid(g, g, g, indexing='ij'), axis=-1))
-    nearest = ((bins[:, None, :] - centres[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
-    return np.where(is_background[nearest], 0, 1).astype(np.uint8).reshape(16, 16, 16)
+    nearest = np.empty(len(bins), np.int64)
+    for i in range(0, len(bins), 8192):                         # in parts: 32 steps = 32,768 colours
+        nearest[i:i + 8192] = ((bins[i:i + 8192, None, :] - centres[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
+    return np.where(is_background[nearest], 0, 1).astype(np.uint8).reshape(steps, steps, steps)
 
 
 def suggest_clicks(rgb, groups=8, tolerance=14.0, per_group=2, seed=0):
@@ -153,9 +161,9 @@ def suggest_clicks(rgb, groups=8, tolerance=14.0, per_group=2, seed=0):
 
 
 def classify(rgb, table):
-    """Class (0 or 1) of every pixel of an RGB image, the way CHROMAS applies a table (segment_image_with_lookup)."""
-    q = (rgb >> 4).astype(np.uint16)
-    return table.reshape(-1)[q[..., 0] << 8 | q[..., 1] << 4 | q[..., 2]]
+    """Class (0 or 1) of every pixel of an RGB image, the way the run applies a table of any size (16 steps: exactly
+    as CHROMAS's segment_image_with_lookup)."""
+    return ye.apply_table(rgb, table)
 
 
 # Pale chromatophore edges: an expanded yellow or orange chromatophore spreads as thin, pale pigment that a table made
@@ -165,7 +173,9 @@ def classify(rgb, table):
 # 5-30 and its hue is unreliable, so a hue/saturation test (hue 5-30, saturation >= 45) caught 0.2% of it.  On FASTEC
 # 000026 the clear background stays below b* -6 and b* > -2 adds 50 colours: the yellows' largest areas grew by a
 # median 33% (up to 64%), touching none of the clear background.
-PALE_MIN_WARMTH = -2.0      # default; [chromas] pale_min_warmth in config.defaults.toml overrides it (cb.settings)
+NO_TABLE = '(none: colours from your clicks)'
+EDGE_CHOICES = ['Off', '70%', '60%', '50%', '40%', '30%', '20%', '15%']   # Edge fit slider: off, then tight -> wide
+PALE_MARGIN = ye.PALE_MARGIN  # default; [chromas] pale_margin in config.defaults.toml overrides it (cb.settings)
 PALE_NEAR_PX = 7            # within this many pixels of pigment the table already counts
 PALE_FAR_PX = 15            # 'clear background': further than this from any pigment or coloured pixel
 PALE_SHARE = 0.9            # a colour is added only if at least this share of its pixels are such edges
@@ -178,43 +188,57 @@ def _warmth(bgr):
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)[..., 2].astype(np.int16) - 128
 
 
-def pale_min_warmth():
-    """The warmth a missed pixel needs to count as pale pigment: [chromas] pale_min_warmth, else PALE_MIN_WARMTH."""
+def pale_margin():
+    """How much warmer (Lab b*) than the video's own skin a missed pixel must be to count as pale pigment:
+    [chromas] pale_margin, else PALE_MARGIN.  Measured from the skin, not as a fixed b*, because the skin's own colour
+    differs between cameras: FASTEC skin is bluish (b* about -8 to -10), TS skin slightly warm (about +1), so the old
+    fixed b* above -2 let TS's whole background in (1.9 million px per frame) while it suited FASTEC."""
     try:
-        return float(cb.settings().get('pale_min_warmth', PALE_MIN_WARMTH))
+        return float(cb.settings().get('pale_margin', PALE_MARGIN))
     except Exception:
-        return PALE_MIN_WARMTH
+        return PALE_MARGIN
+
+
+def skin_warmth(frames, flat):
+    """Median Lab b* of the skin (pixels further than PALE_FAR_PX from anything the table counts) in sampled frames."""
+    far_k = np.ones((2 * PALE_FAR_PX + 1,) * 2, np.uint8)
+    vals = []
+    for k, warmth in frames:
+        clear = cv2.dilate((flat[k] > 0).astype(np.uint8), far_k) == 0
+        vals.append(warmth[::4, ::4][clear[::4, ::4]])
+    vals = np.concatenate(vals) if vals else np.zeros(0)
+    return float(np.median(vals)) if vals.size else 0.0
 
 
 _FRAME_CACHE = {'key': None, 'frames': None}
 _FRAME_LOCK = threading.Lock()
 
 
-def _warm_frames(video):
+def _warm_frames(video, steps=None):
     """Read the frames the pale edge search uses into the cache (background thread at Load video), so the search
     that starts after the first clicks is quick.  Errors are left for the search itself to report."""
     try:
-        sampled_frames(video)
+        sampled_frames(video, steps=ye.STEPS if steps is None else steps)
     except Exception:
         pass
 
 
-def sampled_frames(video, n_frames=PALE_FRAMES):
+def sampled_frames(video, n_frames=PALE_FRAMES, steps=16):
     """[(colour index of every pixel (uint16, as classify uses it), Lab b* warmth (int16)), ...] for n_frames frames
     spread over the video.  Reading them (jumping through the video) is most of a pale-edge search, so the frames of
     the last video searched are kept in memory (about 3 bytes per pixel per frame: ~100 MB for 24 frames of
     1350 x 1076) until another video is searched or the file changes."""
     with _READ_LOCK:            # one reader at a time: a search started while Load video's read runs waits for it
-        return _sampled_frames(video, n_frames)
+        return _sampled_frames(video, n_frames, steps)
 
 
 _READ_LOCK = threading.Lock()
 
 
-def _sampled_frames(video, n_frames):
+def _sampled_frames(video, n_frames, steps=16):
     p = Path(str(video))
     st = p.stat()
-    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, int(n_frames))
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, int(n_frames), int(steps))
     with _FRAME_LOCK:
         if _FRAME_CACHE['key'] == key:
             return _FRAME_CACHE['frames']
@@ -226,40 +250,46 @@ def _sampled_frames(video, n_frames):
         ok, bgr = cap.read()
         if not ok:
             continue
-        q = (cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) >> 4).astype(np.uint16)
-        frames.append((q[..., 0] << 8 | q[..., 1] << 4 | q[..., 2], _warmth(bgr)))
+        # colour index at the table's own steps (16: CHROMAS's tables; 32: the picker's), as classify reads it
+        k = ye.table_index(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), steps)
+        frames.append((k.astype(np.uint16 if steps <= 32 else np.int32), _warmth(bgr)))
     cap.release()
     with _FRAME_LOCK:
         _FRAME_CACHE['key'], _FRAME_CACHE['frames'] = key, frames
     return frames
 
 
-def pale_edge_bins(video, table, n_frames=PALE_FRAMES, min_share=PALE_SHARE, min_warmth=None):
-    """(flat indices of the 16x16x16 colours to add, report) for a table on a video: the warm (yellow-orange) colours
+def pale_edge_bins(video, table, n_frames=PALE_FRAMES, min_share=PALE_SHARE, min_warmth=None, margin=None):
+    """(flat indices of the table's colours to add (16x16x16 or 32x32x32, as the table), report) for a table on a video: the warm (yellow-orange) colours
     found next to counted pigment but not counted themselves, kept only when they (almost) never occur in clear
-    background.  min_warmth: Lab b* a pixel needs (None = pale_min_warmth()).  The report also gives it.
+    background.  A pixel needs a Lab b* above the video's own skin (skin_warmth) + margin (None = pale_margin());
+    min_warmth, if given, is a fixed b* instead.  The report gives both.
     The report: frames sampled, colours added, edge pixels gained and background pixels that the added colours cover
     (count and share)."""
     flat = np.asarray(table).reshape(-1)
-    min_warmth = pale_min_warmth() if min_warmth is None else float(min_warmth)
-    edge, clear = np.zeros(4096), np.zeros(4096)
+    steps = ye.table_steps(flat)                # 16 (CHROMAS's tables) or 32 (the picker's): indices follow the table
+    n_bins = steps ** 3
+    edge, clear = np.zeros(n_bins), np.zeros(n_bins)
     near_k = np.ones((2 * PALE_NEAR_PX + 1,) * 2, np.uint8)
     far_k = np.ones((2 * PALE_FAR_PX + 1,) * 2, np.uint8)
-    frames = sampled_frames(video, n_frames)
+    frames = sampled_frames(video, n_frames, steps)
+    skin = skin_warmth(frames, flat)
+    margin = pale_margin() if margin is None else float(margin)
+    min_warmth = skin + margin if min_warmth is None else float(min_warmth)
     for k, warmth in frames:
         counted = flat[k] > 0
         coloured = warmth > min_warmth
         missed = coloured & ~counted & (cv2.dilate(counted.astype(np.uint8), near_k) > 0)
         background = cv2.dilate((counted | coloured).astype(np.uint8), far_k) == 0
-        edge += np.bincount(k[missed], minlength=4096)
-        clear += np.bincount(k[background], minlength=4096)
+        edge += np.bincount(k[missed], minlength=n_bins)
+        clear += np.bincount(k[background], minlength=n_bins)
     sampled = len(frames)
     cand = np.where((edge > 0) & (flat == 0))[0]
     add = cand[edge[cand] / (edge[cand] + clear[cand]) >= min_share]
     # stray: pixels the added colours count away from any pigment the table counts (further than PALE_FAR_PX).  The
     # share test above cannot see a flood: once the warmth is as low as the background's own, little 'clear
     # background' is left to test against, so it is measured here directly (on FASTEC 000160: 0% at -10, 6% at -12)
-    is_add = np.zeros(4096, bool)
+    is_add = np.zeros(n_bins, bool)
     is_add[add] = True
     stray = total = 0
     for k, _ in frames:
@@ -270,7 +300,7 @@ def pale_edge_bins(video, table, n_frames=PALE_FRAMES, min_share=PALE_SHARE, min
     report = {'frames': sampled, 'colours_added': int(len(add)), 'edge_px_gained': int(edge[add].sum()),
               'edge_px_missed': int(edge[cand].sum()), 'background_px': int(clear[add].sum()),
               'background_share_pct': round(100.0 * float(clear[add].sum()) / max(float(clear.sum()), 1.0), 4),
-              'min_warmth': min_warmth, 'stray_pct': round(100.0 * stray / max(total, 1), 3)}
+              'min_warmth': round(min_warmth, 1), 'skin_warmth': round(skin, 1), 'margin': margin, 'stray_pct': round(100.0 * stray / max(total, 1), 3)}
     return add, report
 
 
@@ -280,7 +310,7 @@ def with_pale_edges(table, bins):
     out = np.asarray(table, dtype=np.uint8).copy().reshape(-1)
     bins = np.asarray(bins, dtype=np.int64)
     out[bins[out[bins] == 0]] = 1
-    return out.reshape(16, 16, 16)
+    return out.reshape(np.asarray(table).shape)          # 16 or 32 steps, as the table came
 
 
 def outline(mask, thickness=1):
@@ -295,13 +325,17 @@ def outline(mask, thickness=1):
 PALE_SHOWN = (0, 190, 255)     # preview colour of the pixels that only the added pale edge colours count
 
 
-def preview_image(rgb, table, view, clicked_table=None):
+def preview_image(rgb, table, view, clicked_table=None, added=None):
     """The right-hand picture: the frame with the result of the table drawn on it.  With clicked_table (the table from
-    the clicks alone, when pale edges were added), the pixels only the pale edge colours count are shown in cyan."""
+    the clicks alone, when pale edges were added), the pixels only the pale edge colours count are shown in cyan;
+    added (bool, the frame's shape): the pixels Yellow edges adds, in cyan too (they count as chromatophore)."""
     if table is None:
         return rgb
     cls = classify(rgb, table)
     pale = (cls > 0) & (classify(rgb, clicked_table) == 0) if clicked_table is not None else None
+    if added is not None:
+        cls = np.where(added, 1, cls).astype(cls.dtype)
+        pale = added if pale is None else (pale | added)
     if view == VIEWS[0]:                                        # chromatophore pixels in magenta, pale edges in cyan
         out = rgb.astype(np.float32)
         out[cls > 0] = 0.4 * out[cls > 0] + 0.6 * np.array([255, 0, 255], np.float32)
@@ -320,15 +354,64 @@ def preview_image(rgb, table, view, clicked_table=None):
     return out
 
 
-def save_table(path, table, pale=None):
+def save_table(path, table, pale=None, edges=None, state=None):
     """Write a table in the form CHROMAS reads (it loads `weights` and `color_space`).  pale: (used, warmth, colours)
-    of Add pale edges, kept in the same file (CHROMAS ignores the extra entries) so the table always says how it was
-    made: it is copied to the dataset's export folder after the run and shown in the Datasets table."""
+    of pale edge colours (old tables); edges: (Edge fit 'On'/'Off', edge point).  Kept in the same file (CHROMAS
+    ignores the extra entries) so the table always says how it was made: it is copied to the dataset's export folder
+    after the run and shown in the Datasets table, and a run with this table applies it (chromas_bridge.run_pipeline
+    starts yellow_edges.py when the edge fit is on or the table is not 16 steps)."""
     extra = {}
     if pale is not None:
         used, warmth, n = pale
         extra = dict(pale_edges=np.array(bool(used)), pale_warmth=np.array(float(warmth)), pale_colours=np.array(int(n)))
+    if edges is not None:
+        setting, point = edges[:2]
+        extra.update(edge_fit=np.array(str(setting)), edge_point=np.array(float(point)))
+    if state is not None:          # the picker's clicks and settings, so the table can be opened and changed later
+        extra['picker_state'] = np.array(json.dumps(state))
     np.savez(str(path), weights=table, color_space=np.array('RGB'), **extra)
+
+
+def table_video(path):
+    """The video a saved colour table was made from: recorded in the table (picker_state, from 11 Dec 2026), else the
+    original video of the dataset of the same name (its export info.json), else None."""
+    path = Path(path)
+    try:
+        with np.load(path, allow_pickle=False) as d:
+            if 'picker_state' in d.files:
+                v = json.loads(str(d['picker_state'])).get('video')
+                if v:
+                    return v
+    except Exception:
+        pass
+    name = path.name.replace('.lookup_table.npz', '')
+    try:
+        info = json.loads((cb.EXPORT_DIR / name / 'info.json').read_text(encoding='utf-8'))
+        v = (info.get('attrs') or {}).get('original_video') or ''
+        return Path(str(v).replace('\\', '/')).name or None
+    except Exception:
+        return None
+
+
+def table_record(path):
+    """What is known about how a saved colour table was made: its own entries, the picker state saved with it and the
+    run settings of the dataset of the same name (processed/chromas_export/<name>/run_info.json)."""
+    path = Path(path)
+    name = path.name.replace('.lookup_table.npz', '')
+    rec = {'name': name, 'saved': datetime.fromtimestamp(path.stat().st_mtime), 'state': None, 'run': None}
+    with np.load(path, allow_pickle=False) as d:
+        w = d['weights']
+        rec['steps'], rec['counted'] = ye.table_steps(w), int((w > 0).sum())
+        rec['pale'] = ((bool(d['pale_edges']), float(d['pale_warmth']), int(d['pale_colours']))
+                       if 'pale_edges' in d.files else None)
+        if 'picker_state' in d.files:
+            rec['state'] = json.loads(str(d['picker_state']))
+    rec['mode'], rec['edge_point'], _ = ye.table_settings(path)
+    try:
+        rec['run'] = json.loads((cb.EXPORT_DIR / name / 'run_info.json').read_text(encoding='utf-8')).get('run_settings')
+    except Exception:
+        pass
+    return rec
 
 
 # ── the dashboard part ───────────────────────────────────────────────────────────────────────────
@@ -337,9 +420,10 @@ class ColourPicker(param.Parameterized):
     error message, or None when the run started."""
     version = param.Integer(0)                                  # changes whenever the frame or the clicks change
 
-    def __init__(self, video_in, on_run, name_in=None, **kw):
+    def __init__(self, video_in, on_run, name_in=None, on_settings=None, **kw):
         super().__init__(**kw)
         self.video_in, self.on_run, self.name_in = video_in, on_run, name_in      # name_in: the form's dataset name box
+        self.on_settings = on_settings          # on_settings(run settings dict): fill them into the run form (card 1)
         self.clicks = []                                        # dicts: kind, time, x, y, rgb
         self.frame = None
         self.table = None
@@ -377,23 +461,44 @@ class ColourPicker(param.Parameterized):
         self.stats = pn.pane.Markdown('', width=SIDE_WIDTH - 20)
         self.run_btn = pn.widgets.Button(name='Use these colours and run CHROMAS', button_type='primary', disabled=True,
                                          width=300, css_classes=['gl-fit-anchor-bottom'])   # on screen with Load video
-        # one tick box beside the pictures: ticked = the pale edge colours are found and added (cyan in the preview);
-        # unticked = taken out again.  Ticked by default: the search starts by itself once there is a Background and a
-        # Chromatophore click.  _pale_quiet: set while the code itself changes the box, so no search starts
+        # Edge fit: one setting beside the pictures (yellow_edges.py).  On (the default) = every chromatophore grown out
+        # to the halfway point between the skin around it and its own inside colour, only through pixels joined to it,
+        # and holes inside it filled; Off = the colour table only.  Added pixels are cyan in the preview, and the run
+        # does exactly what the preview shows.
+        # one slider, always on screen (a collapsible Fine-tune card did not open after the tab was redrawn): Off at the
+        # left, then the edge point from tight (70% of the way from skin to pigment) to wide (15%); 50% = halfway
+        self.edge_fit = pn.widgets.DiscreteSlider(name='Edge fit (left: off; right: wider rims)', options=EDGE_CHOICES,
+                                                  value=f'{round(100 * ye.EDGE_POINT)}%', width=SIDE_WIDTH - 60,
+                                                  margin=(0, 10, 0, 20))
+        self.edges_note = pn.pane.Markdown('', width=SIDE_WIDTH - 20)
+        self.pale_margin = pn.widgets.FloatSlider(name='Pale colours warmer than the skin by (Lab b*)',
+                                                  start=2.0, end=16.0, step=0.5, value=pale_margin(),
+                                                  width=SIDE_WIDTH - 60, margin=(0, 10, 0, 20))
+        self._edges_cache = {'key': None, 'mask': None, 'text': ''}
+        # Add pale edges (ticked by default, as before Edge fit came in): after the first Background + Chromatophore
+        # clicks, pale_edge_bins looks in 24 frames for warm (yellow, orange) colours next to counted pigment that the
+        # clicks missed, and adds them to the table (cyan in the preview).  Edge fit can only widen pigment the table
+        # already counts, so a pale yellow chromatophore whose colour no click covers needs this.
+        # _pale_quiet: set while the code itself changes the box, so no search starts
         self.pale_box = pn.widgets.Checkbox(name='Add pale edges (yellow, orange chromatophores)', value=True,
-                                            width=360, margin=(8, 10, 0, 10))
+                                            width=SIDE_WIDTH - 20, margin=(4, 10, 0, 10))
         self._pale_quiet = False
         self._pale_searching = False
-        # how warm (Lab b*) a missed colour must be to count as pale pigment: starts at [chromas] pale_min_warmth;
-        # moving it looks again (on release).  Higher = stricter (less haze), lower = fainter rims (background below ~-5)
-        self.pale_warmth = pn.widgets.FloatSlider(name='Pale edge warmth, Lab b* above (higher = stricter)',
-                                                  start=-20.0, end=20.0, step=0.5, value=pale_min_warmth(),
-                                                  width=SIDE_WIDTH - 60, margin=(0, 10, 0, 30))
         self.pale_note = pn.pane.Markdown('', width=SIDE_WIDTH - 20)
         # replace a dataset of the same name (off by default; unticks itself after each run)
         self.overwrite_box = pn.widgets.Checkbox(name='Overwrite a dataset of the same name (old CHROMAS result goes to '
                                                  'the trash)', value=False, width=SIDE_WIDTH - 20)
         self.plot = pn.Column(pn.pane.Markdown('*Choose or type the video in the Video box above, then press **Load video**.*'))
+        # start from a colour table saved by an earlier run: its colours become the picker's table (shown in the
+        # preview), its Edge fit goes on the slider, and your clicks then adjust it (a Chromatophore click counts the
+        # colours in its square, a Background click takes them out).  '(none)' or Suggest colours goes back to clicks.
+        self.saved_in = pn.widgets.Select(name='Start from a colour table saved for this video (newest first)',
+                                          options={NO_TABLE: ''}, value='', width=560)
+        self.saved_info = pn.pane.Markdown('', width=760)
+        self.loaded = None                                      # {'name', 'table', 'pale'} while a saved table is used
+        self.saved_in.param.watch(self._saved_chosen, 'value')
+        self.video_in.param.watch(lambda *_: self._saved_options(), 'value')
+        self._saved_options()
 
         self.load_btn.on_click(self._load)
         self.suggest_btn.on_click(lambda _: self._suggest())
@@ -405,7 +510,8 @@ class ColourPicker(param.Parameterized):
         self.clear_btn.on_click(self._clear)
         self.run_btn.on_click(self._run)
         self.pale_box.param.watch(self._pale_ticked, 'value')
-        self.pale_warmth.param.watch(self._pale_warmth_moved, 'value_throttled')
+        self.pale_margin.param.watch(self._pale_warmth_moved, 'value_throttled')
+        self.edge_fit.param.watch(self._edges_changed, 'value')
         self.view.param.watch(lambda *_: self._touch(), 'value')
         self.list.param.watch(lambda *_: self._touch(), 'selection')     # ticking a row rings that click on the frame
 
@@ -423,23 +529,32 @@ class ColourPicker(param.Parameterized):
                 '    - **Chromatophore** on any pigment that is missing, in its dark centre, not its soft edge.\n'
                 '4. Move the slider to check other frames before you run: the table is made from the colours, wherever '
                 'they were clicked.\n'
-                '5. Yellow and orange chromatophores spread as thin, pale pigment when they expand, which clicks on '
-                'their centres can miss (their area then stops growing too early). **Add pale edges** beside the '
-                'pictures (ticked by default) adds those colours and the preview shows them in **cyan**. Check a frame where the '
-                'yellow chromatophores are expanded. The run uses exactly the colours the preview shows: pale edges '
-                'are included only while the box is ticked.\n\n'
+                '5. Chromatophores fade into the skin through a soft rim (blur), and colours alone cut that rim '
+                'wherever their colour steps fall, so pale yellows in particular are measured too small. **Edge fit** '
+                'beside the pictures (a slider: **50%** by default, far left **Off**) grows every chromatophore out to the halfway point between '
+                'the skin around it and its own inside colour, only through pixels joined to it, and fills holes '
+                'inside it; nothing is added elsewhere. **Off** is the colours alone. The preview shows what is added '
+                'in **cyan**; check a frame where the chromatophores are expanded. The run does exactly what the '
+                'preview shows.\n'
+                '6. **Add pale edges** (ticked by default) adds the pale yellow and orange colours your clicks missed, '
+                'found next to counted pigment in 24 frames of the video, so a pale yellow chromatophore is counted '
+                'even when no click covers its colour. They are cyan in the preview too. A **Background** click takes '
+                'out the pale colours around it; **Pale colours warmer than the skin by** (the slider under it) sets how warm '
+                'they must be.\n\n'
                 '**Suggest colours settings:** more **Colour groups** finds finer colours; a higher **Background '
                 'tolerance** counts more of the groups as background.', sizing_mode='stretch_width', max_width=900),
             # compact: Load video and the run button fit on one screen with the pictures (plot_tools fits their size);
             # the clicks, pale edges and the run button sit beside the pictures, where a height-limited pair leaves room
             pn.Row(self.load_btn, self.slider),
+            pn.Row(self.saved_in), self.saved_info,
             pn.Row(self.suggest_btn, self.groups, self.tolerance, self.prev_btn, self.next_btn, self.hist_label),
             pn.Row(self.kind, pn.Spacer(width=20), self.radius, self.view),
             self.msg,
             # gl-fit-row / gl-fit-side: the page script sizes the pictures to the row's width less the side column
             pn.Row(self.plot,
                    pn.Column(pn.Spacer(height=SIDE_TOP),           # level with the top of the pictures (under the toolbar)
-                             self.pale_box, self.pale_warmth, self.pale_note, self.stats,
+                             pn.pane.Markdown('**Edge fit** (halfway between skin and pigment)', margin=(4, 10, 0, 10)),
+                             self.edge_fit, self.edges_note, self.pale_box, self.pale_margin, self.pale_note, self.stats,
                              pn.Row(self.undo_btn, self.remove_btn, self.clear_btn),
                              self.list, self.run_btn, self.overwrite_box, width=SIDE_WIDTH, css_classes=['gl-fit-side']),
                    sizing_mode='stretch_width', css_classes=['gl-fit-row']),
@@ -460,6 +575,8 @@ class ColourPicker(param.Parameterized):
                  'rgb': sample_colour(self.frame['rgb'], col, row, self.radius.value)}
         if click['kind'] == KINDS[0]:                           # your Background clicks win over pale edges there
             click['square_bins'] = square_bins(self.frame['rgb'], col, row)
+        if self.loaded is not None:                             # adjusting a saved table: the colours of the square
+            click['steps'], click['bins'] = self._square_steps(col, row)
         self.clicks.append(click)
         self._changed()
 
@@ -483,7 +600,16 @@ class ColourPicker(param.Parameterized):
     def _changed(self):
         bg = [c['rgb'] for c in self.clicks if c['kind'] == KINDS[0]]
         ch = [c['rgb'] for c in self.clicks if c['kind'] == KINDS[1]]
-        self.table = build_table(bg, ch) if bg and ch else None
+        if self.loaded is not None:                             # the saved table, adjusted by the clicks since
+            t = self.loaded['table'].reshape(-1).copy()
+            steps = ye.table_steps(t)
+            for c in self.clicks:
+                bins = c['bins'] if c.get('steps') == steps else \
+                    ye.table_index(np.array([[c['rgb']]], np.uint8), steps).reshape(-1)
+                t[np.asarray(bins, dtype=np.int64)] = 0 if c['kind'] == KINDS[0] else 1
+            self.table = t.reshape(steps, steps, steps)
+        else:
+            self.table = build_table(bg, ch) if bg and ch else None
         self.clicked_table = self.table
         active = self._pale_active()
         if self.table is not None and len(active):
@@ -531,6 +657,8 @@ class ColourPicker(param.Parameterized):
         nb = sum(c['kind'] == KINDS[0] for c in self.clicks)
         nc = len(self.clicks) - nb
         text = f'{nb} background and {nc} chromatophore clicks.'
+        if self.loaded is not None:
+            text = f'Colours from **{self.loaded["name"]}**, adjusted by {nb} background and {nc} chromatophore clicks.'
         if self.frame is not None and self.table is not None:
             pct = 100.0 * float((classify(self.frame['small'], self.table) > 0).mean())
             text += f' On this frame **{pct:.1f}%** of the pixels are chromatophore (class > 0).'
@@ -547,6 +675,7 @@ class ColourPicker(param.Parameterized):
         self.msg.object, self.msg.alert_type, self.msg.visible = text, kind, bool(text)
 
     def _load(self, _):
+        self._saved_options()                                   # tables saved since the page opened
         try:
             self.frame = read_frame(self.video_in.value.strip(), self.slider.value)
         except Exception as exc:
@@ -626,6 +755,9 @@ class ColourPicker(param.Parameterized):
         except Exception as exc:
             self._show(f'Could not suggest colours: {exc}', 'danger')
             return
+        if self.loaded is not None:                             # suggested clicks replace a saved table too
+            self.loaded = None
+            self.saved_in.value = ''
         self._keep_clicks()
         self.clicks = []
         for p in picks:
@@ -743,7 +875,8 @@ class ColourPicker(param.Parameterized):
 
         def right(version):
             pale = self.clicked_table if self.pale_bins is not None and len(self.pale_bins) else None
-            return self._rgb(preview_image(self.frame['small'], self.table, self.view.value, pale)).opts(
+            return self._rgb(preview_image(self.frame['small'], self.table, self.view.value, pale,
+                                           self._edges_added())).opts(
                 title='Preview: ' + self.view.value, **pane_opts)
 
         left_map = hv.DynamicMap(left, streams=[stream])
@@ -752,6 +885,158 @@ class ColourPicker(param.Parameterized):
         layout = (left_map * hv.DynamicMap(marks, streams=[stream])) + hv.DynamicMap(right, streams=[stream])
         # the pair keeps its own size (no stretching), so the two pictures sit side by side with no gap between them
         self.plot[:] = [pn.pane.HoloViews(layout.opts(shared_axes=True), linked_axes=True)]
+
+    # saved colour tables ---------------------------------------------------------------------
+    def _saved_options(self):
+        """The drop-down: the colour tables made for the video in the Video box (table_video), newest first; refreshed
+        when the video changes and at Load video."""
+        try:
+            video = cb.find_video(self.video_in.value.strip()).name
+        except Exception:
+            video = Path(str(self.video_in.value).strip()).name
+        try:
+            out = cb.settings()['output_dir']
+            tables = sorted(out.glob('*.lookup_table.npz'), key=lambda p: p.stat().st_mtime, reverse=True)
+        except Exception:
+            tables = []
+        stem = Path(video).stem if video else ''
+        tables = [p for p in tables if video and (table_video(p) == video or (table_video(p) is None
+                                                                              and p.name.startswith(stem)))]
+        keep = self.saved_in.value
+        opts = {NO_TABLE: ''}
+        opts.update({p.name.replace('.lookup_table.npz', ''): str(p) for p in tables})
+        self.saved_in.options = opts
+        if keep not in opts.values():
+            self.saved_in.value = ''
+
+    def _square_steps(self, col, row):
+        """(steps, colour indices) of the click's square in the loaded table's steps."""
+        steps = ye.table_steps(self.loaded['table'])
+        r, rgb = self.radius.value, self.frame['rgb']
+        h, w = rgb.shape[:2]
+        patch = rgb[max(0, row - r):min(h, row + r + 1), max(0, col - r):min(w, col + r + 1)]
+        return steps, np.unique(ye.table_index(patch, steps)).tolist()
+
+    def _record_text(self, rec):
+        """The parameters a saved table was made with, as shown under the drop-down."""
+        lines = [f'**{rec["name"]}**, saved {rec["saved"]:%d %b %Y %H:%M}',
+                 f'- Colour table: {rec["steps"]} steps per colour, {rec["counted"]:,} colours counted']
+        lines.append('- Edge fit: ' + ('Off' if rec['mode'] == 'off' else f'{round(100 * rec["edge_point"])}%'
+                                       + (' (yellow/orange only, Yellow edges)' if rec['mode'] == 'yellow' else '')))
+        if rec['pale']:
+            used, warmth, n = rec['pale']
+            lines.append(f'- Add pale edges: {"on" if used else "off"}' + (f', {n} pale colours (b* above {warmth:g})' if used else ''))
+        st = rec['state']
+        if st and st.get('from_table'):
+            lines.append(f'- Made from the saved table **{st["from_table"]}**, adjusted by {len(st.get("clicks", []))} '
+                         'clicks: its colours are used as they are; your clicks adjust them.')
+        elif st and st.get('clicks'):
+            nb = sum(c['kind'] == KINDS[0] for c in st['clicks'])
+            lines.append(f'- Clicks: {nb} background, {len(st["clicks"]) - nb} chromatophore; pale colours warmer than '
+                         f'the skin by {st.get("pale_margin", PALE_MARGIN):g}. **Restored below: change any of them and the '
+                         'table is made again.**')
+        else:
+            lines.append('- Clicks: not saved with this table (tables made before 11 Dec 2026 keep only their colours). '
+                         'Its colours are used as they are; your clicks adjust them.')
+        r = rec['run']
+        lines.append('- Run: ' + (f'focus threshold {r.get("focus_threshold")}, min chunk {r.get("min_chunk_frames")}, '
+                                  f'min. territory area {r.get("min_territory_area")} px, border {r.get("border")}, mask '
+                                  f'widening {r.get("mask_widening")}. **Filled into card 1** (change them there).'
+                                  if r else 'no dataset of that name with recorded run settings.'))
+        return '\n'.join(lines)
+
+    def _restore(self, rec):
+        """A table saved with its picker state: the clicks and settings come back, and the table is made from them."""
+        st = rec['state']
+        self.loaded = None
+        self.clicks = [dict(c, rgb=tuple(c['rgb'])) for c in st['clicks']]
+        self.list.selection = []
+        self._pale_job = getattr(self, '_pale_job', 0) + 1
+        self._pale_searching = False
+        self.pale_bins, self._pale_report, self.pale_note.object = None, '', ''
+        for w, k in ((self.groups, 'groups'), (self.tolerance, 'tolerance'), (self.radius, 'radius'),
+                     (self.pale_margin, 'pale_margin')):
+            if k in st:
+                w.value = st[k]
+        self.edge_fit.value = st.get('edge_fit', self.edge_fit.value)
+        self._set_pale_box(bool(st.get('pale_box', False)))
+        self._changed()                                         # makes the table; ticked pale edges are looked for again
+        self._show(f'Clicks and settings of **{rec["name"]}** restored. Change any of them and the table is made again; '
+                   '**Use these colours and run CHROMAS** saves the new version.', 'info')
+
+    def _saved_chosen(self, event):
+        """Use a saved colour table (or go back to clicks with '(none)')."""
+        path = event.new
+        if not path:
+            self.saved_info.object = ''
+            if self.loaded is not None:
+                self.loaded = None
+                self.clicks = []
+                self._changed()
+            return
+        try:
+            rec = table_record(path)
+        except Exception as exc:
+            self._show(f'Could not read that colour table: {exc}', 'danger')
+            return
+        if rec['run'] and self.on_settings is not None:
+            self.on_settings(rec['run'])                         # card 1: the run settings that table was run with
+        self.saved_info.object = self._record_text(rec)
+        if rec['state'] and rec['state'].get('clicks') and not rec['state'].get('from_table'):
+            self._restore(rec)
+            return
+        try:
+            with np.load(path, allow_pickle=False) as d:
+                table = np.asarray(d['weights'], dtype=np.uint8).copy()
+                pale = ((bool(d['pale_edges']), float(d['pale_warmth']), int(d['pale_colours']))
+                        if 'pale_edges' in d.files else None)
+            ye.table_steps(table)
+        except Exception as exc:
+            self._show(f'Could not read that colour table: {exc}', 'danger')
+            return
+        name = Path(path).name.replace('.lookup_table.npz', '')
+        self.loaded = {'name': name, 'table': table, 'pale': pale}
+        self.clicks, self.list.selection = [], []
+        # show exactly what the table did: its pale colours are already in it (no new search), its Edge fit on the slider
+        self._pale_job = getattr(self, '_pale_job', 0) + 1
+        self._pale_searching = False
+        self.pale_bins, self._pale_report, self.pale_note.object = None, '', ''
+        self._set_pale_box(False)
+        mode, point, steps = ye.table_settings(path)
+        self.edge_fit.value = 'Off' if mode == 'off' else min(EDGE_CHOICES[1:], key=lambda v: abs(int(v[:-1]) - 100 * point))
+        self._changed()
+        self._show(f'Colours from **{name}** ({steps} steps per colour; Edge fit {self.edge_fit.value}). Click '
+                   '**Chromatophore** or **Background** on the frame to adjust them, then **Use these colours and run '
+                   f'CHROMAS**. Choose *{NO_TABLE}* or press Suggest colours to go back to clicks.', 'info')
+
+    # Edge fit --------------------------------------------------------------------------------
+    def _edges_changed(self, event):
+        self._touch()
+
+    def _edge_point(self):
+        """The slider's edge point as a fraction (0.5 for '50%'); the default when it is Off."""
+        v = self.edge_fit.value
+        return ye.EDGE_POINT if v == 'Off' else int(v.rstrip('%')) / 100.0
+
+    def _edges_added(self):
+        """The pixels the edge fit adds on the frame shown (bool, the preview's size), or None when Off.  Worked out
+        on the full-size frame, as the run does, and kept until the frame, the colours or the edge point change."""
+        if self.frame is None or self.table is None or self.edge_fit.value == 'Off':
+            self.edges_note.object = ''
+            return None
+        f, point = self.frame, self._edge_point()
+        key = (f['path'], f['time'], hash(self.table.tobytes()), point)
+        c = self._edges_cache
+        if c['key'] != key:
+            added, n = ye.extend(f['rgb'], classify(f['rgb'], self.table) > 0, point)          # every chromatophore
+            h, w = f['small'].shape[:2]
+            small = cv2.resize(added.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+            text = (f'On this frame: **{n} chromatophore{"s" if n != 1 else ""} fitted, +{int(added.sum()):,} px** '
+                    f'(cyan: rims out to {round(100 * point)}% of the way from skin to pigment, and holes filled). '
+                    'Nothing is added away from them.' if n else 'On this frame no chromatophore needs fitting.')
+            c.update(key=key, mask=small, text=text)
+        self.edges_note.object = c['text']
+        return c['mask']
 
     # pale edges ------------------------------------------------------------------------------
     def _set_pale_box(self, value):
@@ -799,7 +1084,7 @@ class ColourPicker(param.Parameterized):
     def _pale_search(self, job, path, table):
         """Background thread: the search, then its result is shown on the server's own thread."""
         try:
-            result = pale_edge_bins(path, table, min_warmth=self.pale_warmth.value)
+            result = pale_edge_bins(path, table, margin=self.pale_margin.value)
         except Exception as exc:
             result = exc
         if self._doc is None:
@@ -817,7 +1102,7 @@ class ColourPicker(param.Parameterized):
             self._changed()
             return
         bins, rep = result
-        self.pale_bins, self._pale_video = bins, path
+        self.pale_bins, self._pale_video, self._pale_min = bins, path, rep['min_warmth']
         self._changed()
         if not len(bins):
             self._pale_report = ''
@@ -826,9 +1111,9 @@ class ColourPicker(param.Parameterized):
         warn = ''
         if rep['stray_pct'] >= PALE_STRAY_WARN:
             warn = (f'⚠️ **Background is coming in:** these colours also count {rep["stray_pct"]:.1f}% of the frame away '
-                    'from any chromatophore. Raise the warmth until this warning goes. ')
+                    'from any chromatophore. Raise **Pale colours warmer than the skin by** until this warning goes, or untick Add pale edges. ')
         self._pale_report = warn + (
-            f'**Added {rep["colours_added"]} pale colour{"s" if rep["colours_added"] != 1 else ""}** (b\\* above {rep["min_warmth"]:g}): '
+            f'**Added {rep["colours_added"]} pale colour{"s" if rep["colours_added"] != 1 else ""}** (b\\* above {rep["min_warmth"]:g}: skin {rep["skin_warmth"]:g} + {rep["margin"]:g}): '
             f'{rep["edge_px_gained"]:,} pale-edge pixels ({100 * rep["edge_px_gained"] / max(rep["edge_px_missed"], 1):.0f}% '
             f'of those missed), {rep["background_share_pct"]:g}% of clear background. Cyan in the preview; the run uses them. '
             'Click **Background** on a cyan spot that is not pigment to leave its colours out.')
@@ -853,11 +1138,12 @@ class ColourPicker(param.Parameterized):
             self._show('The Video box now names a different video from the one loaded here. Press **Load video** '
                        'again, or put the loaded video\'s name back.', 'warning')
             return
-        # the run uses the table exactly as the preview shows it: pale edges only if added with the button
+        # the run does exactly what the preview shows: the table and the edge fit setting, saved inside the table file
+        # (run_pipeline reads it there)
         n_pale = len(self._pale_active())
-        pale_text = (f' Pale edges: the {n_pale} colour{"s" if n_pale != 1 else ""} added with **Add pale edges** are '
-                     'included.' if n_pale else ' No pale edges were added (tick **Add pale edges** before running to '
-                     'include them).')
+        setting = 'Off' if self.edge_fit.value == 'Off' else 'On'
+        point = self._edge_point()
+        pale_text = f' Edge fit: **{round(100 * point)}%** of the way from skin to pigment.' if setting != 'Off' else ' Edge fit: **Off**.'
         out = cb.settings()['output_dir']
         out.mkdir(parents=True, exist_ok=True)
         candidate = out / '_picker_candidate.npz'                 # checked first, so a bad table is never kept for reuse
@@ -890,7 +1176,17 @@ class ColourPicker(param.Parameterized):
             replaced = (f' The old "{dataset}" was taken out of the dashboard and its CHROMAS result moved to the trash '
                         '(Datasets table: Restore CHROMAS result brings it back).')
         final = out / f'{name or video.stem}.lookup_table.npz'      # named after the dataset, so another run's table is not replaced
-        save_table(final, self.table, pale=(n_pale > 0, self.pale_warmth.value, n_pale))
+        pale_rec = (n_pale > 0, getattr(self, '_pale_min', 0.0), n_pale)
+        if self.loaded is not None and not n_pale:
+            pale_rec = self.loaded['pale'] or pale_rec           # the saved table's own pale colours are in it
+        state = {'video': video.name, 'clicks': [{k: (list(v) if isinstance(v, tuple) else v) for k, v in c.items()}
+                                                 for c in self.clicks],
+                 'pale_box': bool(self.pale_box.value), 'pale_margin': float(self.pale_margin.value),
+                 'edge_fit': self.edge_fit.value, 'groups': int(self.groups.value),
+                 'tolerance': float(self.tolerance.value), 'radius': int(self.radius.value),
+                 'from_table': self.loaded['name'] if self.loaded is not None else None}
+        save_table(final, self.table, pale=pale_rec, state=state,
+                   edges=(setting, point))
         error = self.on_run(final)
         if error:
             self._show(error + replaced, 'warning')
